@@ -15,6 +15,7 @@ endpoint, not doubling the ``/v1`` prefix, and turning a problem document into
 a typed exception.
 """
 
+import hashlib
 import re
 import urllib.parse
 
@@ -88,13 +89,12 @@ class Client:
             endpoint = self.http.get_endpoint()
         except ks_exceptions.EndpointNotFound as exc:
             raise exceptions.EndpointNotFound(
-                "no 'backup' endpoint found in the service catalog; "
-                "the backup service may not be deployed in this region, or "
-                "try --os-backup-endpoint"
+                'no "backup" endpoint in the service catalog, '
+                "pass --os-backup-endpoint"
             ) from exc
         if not endpoint:
             raise exceptions.EndpointNotFound(
-                "the service catalog returned an empty 'backup' endpoint"
+                'the service catalog returned an empty "backup" endpoint'
             )
         endpoint = endpoint.rstrip("/")
         if endpoint.endswith("/" + API_VERSION):
@@ -134,6 +134,27 @@ class Client:
     def patch(self, path, body=None, **params):
         params = {k: v for k, v in params.items() if v is not None}
         return self.request("PATCH", path, body=body, params=params or None)
+
+    def put(self, path, body=None):
+        return self.request("PUT", path, body=body)
+
+    def download(self, path, handle):
+        """Stream a binary response into ``handle`` and return its sha256."""
+        resp = self.http.request(
+            self._base_url() + path,
+            "GET",
+            headers={"Accept": "application/octet-stream"},
+            timeout=self._timeout,
+            raise_exc=False,
+            stream=True,
+        )
+        if resp.status_code >= 400:
+            raise exceptions.from_response(resp)
+        digest = hashlib.sha256()
+        for chunk in resp.iter_content(chunk_size=1 << 20):
+            digest.update(chunk)
+            handle.write(chunk)
+        return digest.hexdigest()
 
     def delete(self, path, **params):
         params = {k: v for k, v in params.items() if v is not None}
@@ -187,18 +208,18 @@ class Client:
     def plan_delete(self, plan_id):
         return self.delete(f"/v1/plans/{self.plan_find(plan_id)}")
 
-    def plan_refusals(self, plan_id):
-        return self.list_all(f"/v1/plans/{self.plan_find(plan_id)}/refusals")
+    def plan_exceptions(self, plan_id):
+        return self.list_all(f"/v1/plans/{self.plan_find(plan_id)}/exceptions")
 
     def plan_sla(self, plan_id):
         return self.get(f"/v1/plans/{self.plan_find(plan_id)}/sla")
 
-    def plan_restore(self, plan_id):
+    def plan_undelete(self, plan_id):
         return self.post(f"/v1/plans/{self.plan_find(plan_id)}/undelete")
 
-    def plan_missed_ticks(self, plan_id, **filters):
+    def plan_missed_backups(self, plan_id, **filters):
         return self.list_all(
-            f"/v1/plans/{self.plan_find(plan_id)}/missed-ticks", **filters)
+            f"/v1/plans/{self.plan_find(plan_id)}/missed-backups", **filters)
 
     def policy_list(self, **filters):
         return self.list_all("/v1/policies", **filters)
@@ -217,10 +238,13 @@ class Client:
             f"/v1/policies/{self.policy_find(policy)}", body,
             apply_to_existing="true" if apply_to_existing else None)
 
-    def policy_assign(self, policy, body, remove=False):
+    def policy_assign(self, policy, body):
         return self.post(
-            f"/v1/policies/{self.policy_find(policy)}/assign", body,
-            remove="true" if remove else None)
+            f"/v1/policies/{self.policy_find(policy)}/assign", body)
+
+    def policy_unassign(self, policy, body):
+        return self.post(
+            f"/v1/policies/{self.policy_find(policy)}/unassign", body)
 
     def policy_deprecate(self, policy):
         return self.post(f"/v1/policies/{self.policy_find(policy)}/deprecate")
@@ -242,6 +266,15 @@ class Client:
     def vault_show(self, vault):
         return self.get(f"/v1/vaults/{self.vault_find(vault)}")
 
+    def vault_create(self, body):
+        return self.post("/v1/vaults", body)
+
+    def vault_update(self, vault, body):
+        return self.patch(f"/v1/vaults/{self.vault_find(vault)}", body)
+
+    def vault_delete(self, vault):
+        return self.delete(f"/v1/vaults/{self.vault_find(vault)}")
+
     def legal_hold_create(self, body):
         return self.post("/v1/legal-holds", body)
 
@@ -259,30 +292,33 @@ class Client:
     def resource_list(self, **filters):
         return self.list_all("/v1/resources", **filters)
 
-    # -- points ------------------------------------------------------------
+    # -- backups -----------------------------------------------------------
 
-    def point_list(self, **filters):
-        return self.list_all("/v1/points", **filters)
+    def backup_list(self, **filters):
+        return self.list_all("/v1/backups", **filters)
 
-    def point_create(self, body):
-        return self.post("/v1/points", body)
+    def backup_create(self, body):
+        return self.post("/v1/backups", body)
 
-    def point_show(self, point_id, **params):
-        return self.get(f"/v1/points/{_path_id(point_id)}", **params)
+    def backup_show(self, backup_id, **params):
+        return self.get(f"/v1/backups/{_path_id(backup_id)}", **params)
 
-    def point_delete(self, point_id):
-        return self.delete(f"/v1/points/{_path_id(point_id)}")
+    def backup_delete(self, backup_id):
+        return self.delete(f"/v1/backups/{_path_id(backup_id)}")
 
-    def point_metrics(self, point_id, **params):
-        return self.get(f"/v1/points/{_path_id(point_id)}/metrics", **params)
+    def backup_undelete(self, backup_id):
+        return self.post(f"/v1/backups/{_path_id(backup_id)}/undelete")
 
-    def point_verify(self, point_id):
-        return self.post(f"/v1/points/{_path_id(point_id)}/verify")
+    def backup_metrics(self, backup_id, **params):
+        return self.get(f"/v1/backups/{_path_id(backup_id)}/metrics", **params)
 
-    def point_document(self, point_id, repository, domain=None):
-        # The repository is required: a point document is read out of the
+    def backup_verify(self, backup_id):
+        return self.post(f"/v1/backups/{_path_id(backup_id)}/verify")
+
+    def backup_record(self, backup_id, repository, domain=None):
+        # The repository is required: a backup record is read out of the
         # object store, and the API will not guess which one.
-        return self.get(f"/v1/points/{_path_id(point_id)}/document",
+        return self.get(f"/v1/backups/{_path_id(backup_id)}/record",
                         repository=repository, domain=domain)
 
     # -- retention ---------------------------------------------------------
@@ -341,6 +377,10 @@ class Client:
     def group_show(self, group_id):
         return self.get(f"/v1/protection-groups/{self.group_find(group_id)}")
 
+    def group_update(self, group_id, body):
+        return self.patch(
+            f"/v1/protection-groups/{self.group_find(group_id)}", body)
+
     def group_delete(self, group_id, keep_resources=False):
         return self.delete(
             f"/v1/protection-groups/{self.group_find(group_id)}",
@@ -349,7 +389,7 @@ class Client:
     def group_register(self, repository_id, group_uid, target_project_id,
                        policy_id, origin_cloud=None, name=None,
                        target_domain_id=None, mapping_profile_id=None,
-                       bubble_policy_id=None, test_every=None,
+                       test_profile_id=None, test_every=None,
                        standby_pool=None, standby_site_id=None,
                        standby_prefix=None, accept_gaps=None,
                        network_map=None):
@@ -362,7 +402,7 @@ class Client:
         body.update(self._dr_body(
             name=name, target_domain_id=target_domain_id,
             mapping_profile_id=mapping_profile_id,
-            bubble_policy_id=bubble_policy_id, test_every=test_every,
+            test_profile_id=test_profile_id, test_every=test_every,
             accept_gaps=accept_gaps or None,
             network_map=network_map or None) or {})
         if standby_pool:
@@ -380,14 +420,14 @@ class Client:
         return self.get(
             f"/v1/protection-groups/{self.group_find(group_id)}/mirror")
 
-    def group_arm(self, group_id, expires_in=None):
+    def group_delegation_create(self, group_id, expires_in=None):
         return self.post(
-            f"/v1/protection-groups/{self.group_find(group_id)}/arm",
+            f"/v1/protection-groups/{self.group_find(group_id)}/delegation",
             self._dr_body(expires_in=expires_in))
 
-    def group_disarm(self, group_id):
+    def group_delegation_delete(self, group_id):
         return self.delete(
-            f"/v1/protection-groups/{self.group_find(group_id)}/arm")
+            f"/v1/protection-groups/{self.group_find(group_id)}/delegation")
 
     def capabilities(self):
         return self.get("/v1/capabilities")
@@ -410,54 +450,54 @@ class Client:
 
     def group_recover(self, group_id, mode, confirm=False, reason=None,
                       wait_for_release=None, recovery_point=None,
-                      max_point_age=None, overwrite_diverged=False,
+                      max_recovery_point_age=None, overwrite_diverged=False,
                       dry_run=False):
         body = {"mode": mode}
         body.update(self._dr_body(
             confirm_primary_may_be_serving_writes=confirm, reason=reason,
             wait_for_release=wait_for_release, recovery_point=recovery_point,
-            max_point_age=max_point_age,
+            max_recovery_point_age=max_recovery_point_age,
             overwrite_diverged=overwrite_diverged) or {})
         return self.post(
             f"/v1/protection-groups/{self.group_find(group_id)}/recover",
             body, dry_run="true" if dry_run else None)
 
-    def group_test(self, group_id, bubble_policy_id=None, reason=None,
+    def group_test(self, group_id, test_profile_id=None, reason=None,
                    dry_run=False):
         return self.post(
             f"/v1/protection-groups/{self.group_find(group_id)}/test",
-            self._dr_body(bubble_policy_id=bubble_policy_id, reason=reason),
+            self._dr_body(test_profile_id=test_profile_id, reason=reason),
             dry_run="true" if dry_run else None)
 
-    def bubble_policy_list(self, **filters):
-        return self.list_all("/v1/bubble-policies", **filters)
+    def test_profile_list(self, **filters):
+        return self.list_all("/v1/test-profiles", **filters)
 
-    def bubble_policy_find(self, ref):
-        return self._find("bubble policy", ref, self.bubble_policy_list)
+    def test_profile_find(self, ref):
+        return self._find("test profile", ref, self.test_profile_list)
 
-    def bubble_policy_create(self, body):
-        return self.post("/v1/bubble-policies", body)
+    def test_profile_create(self, body):
+        return self.post("/v1/test-profiles", body)
 
-    def bubble_policy_update(self, policy, body):
+    def test_profile_update(self, profile, body):
         return self.patch(
-            f"/v1/bubble-policies/{self.bubble_policy_find(policy)}", body)
+            f"/v1/test-profiles/{self.test_profile_find(profile)}", body)
 
-    def bubble_policy_delete(self, policy):
+    def test_profile_delete(self, profile):
         return self.delete(
-            f"/v1/bubble-policies/{self.bubble_policy_find(policy)}")
+            f"/v1/test-profiles/{self.test_profile_find(profile)}")
 
     def group_resync(self, group_id, confirm=False, reason=None,
-                     skip_divergence_point=False, dry_run=False):
+                     skip_divergence_backup=False, dry_run=False):
         return self.post(
             f"/v1/protection-groups/{self.group_find(group_id)}/resync",
             self._dr_body(confirm_discard_local_writes=confirm,
-                          skip_divergence_point=skip_divergence_point,
+                          skip_divergence_backup=skip_divergence_backup,
                           reason=reason),
             dry_run="true" if dry_run else None)
 
-    def group_retire(self, group_id, reason=None, dry_run=False):
+    def group_cleanup(self, group_id, reason=None, dry_run=False):
         return self.post(
-            f"/v1/protection-groups/{self.group_find(group_id)}/retire",
+            f"/v1/protection-groups/{self.group_find(group_id)}/cleanup",
             self._dr_body(reason=reason),
             dry_run="true" if dry_run else None)
 
@@ -513,27 +553,34 @@ class Client:
     def binding_show(self, binding_id):
         return self.get(f"/v1/recovery-bindings/{_path_id(binding_id)}")
 
-    def binding_create(self, body):
-        return self.post("/v1/recovery-bindings", body)
+    def binding_create(self, body, dry_run=False):
+        return self.post("/v1/recovery-bindings", body,
+                         dry_run="true" if dry_run else None)
 
     def binding_delete(self, binding_id):
         return self.delete(f"/v1/recovery-bindings/{_path_id(binding_id)}")
 
-    def binding_dry_run(self, binding_id, body=None):
-        return self.post(f"/v1/recovery-bindings/{_path_id(binding_id)}/dry-run", body)
+    def mapping_profile_list(self):
+        return self.list_all("/v1/mapping-profiles")
 
-    def recovery_profile_list(self):
-        return self.list_all("/v1/recovery-profiles")
+    def mapping_profile_create(self, body):
+        return self.post("/v1/mapping-profiles", body)
 
-    def recovery_profile_create(self, body):
-        return self.post("/v1/recovery-profiles", body)
+    def mapping_profile_find(self, ref):
+        return self._find("mapping profile", ref, self.mapping_profile_list)
 
-    def recovery_profile_find(self, ref):
-        return self._find("recovery profile", ref, self.recovery_profile_list)
+    def mapping_profile_show(self, ref):
+        pid = self.mapping_profile_find(ref)
+        for profile in self.mapping_profile_list():
+            if profile.get("id") == pid:
+                return profile
+        raise exceptions.NotFound(
+            status_code=404, code="not_found",
+            detail=f'no mapping profile "{ref}"')
 
-    def recovery_profile_delete(self, profile):
-        pid = self.recovery_profile_find(profile)
-        return self.delete(f"/v1/recovery-profiles/{pid}")
+    def mapping_profile_delete(self, profile):
+        pid = self.mapping_profile_find(profile)
+        return self.delete(f"/v1/mapping-profiles/{pid}")
 
     def standby_list(self, **filters):
         return self.list_all("/v1/standbys", **filters)
@@ -555,7 +602,7 @@ class Client:
     def repository_list(self, **filters):
         return self.list_all("/v1/repositories", **filters)
 
-    def repository_register(self, body):
+    def repository_create(self, body):
         return self.post("/v1/repositories", body)
 
     def repository_find(self, ref):
@@ -588,7 +635,7 @@ class Client:
         # operator did not name.
         raise exceptions.NotFound(
             status_code=409, code="conflict",
-            detail=f'{len(matches)} {kind}s are named "{ref}"; use an id')
+            detail=f'{len(matches)} {kind}s are named "{ref}", use an id')
 
     def plan_find(self, ref):
         """Resolve a plan name to its id."""
@@ -611,7 +658,7 @@ class Client:
         return self.get(f"/v1/repositories/{rid}/usage")
 
     def repository_health(self):
-        return self.get("/v1/repositories/health")
+        return self.get("/v1/repository-health")
 
     def repository_groups(self, repository_id, origin_cloud=None):
         rid = self.repository_find(repository_id)
@@ -656,3 +703,37 @@ class Client:
 
     def usage(self, **params):
         return self.get("/v1/usage", **params)
+
+    # -- projects, quotas and support (operator) ---------------------------
+
+    def project_purge(self, project_id):
+        return self.post(f"/v1/projects/{_path_id(project_id)}/purge")
+
+    @staticmethod
+    def _quota_path(project=None, domain=None, defaults=False):
+        if defaults:
+            return "/v1/quotas/defaults"
+        if domain:
+            return f"/v1/quotas/domains/{_path_id(domain)}"
+        if project:
+            return f"/v1/quotas/projects/{_path_id(project)}"
+        return "/v1/quotas"
+
+    def quota_show(self, project=None, domain=None, defaults=False):
+        return self.get(self._quota_path(project, domain, defaults))
+
+    def quota_set(self, body, project=None, domain=None, defaults=False):
+        return self.put(self._quota_path(project, domain, defaults), body)
+
+    def quota_unset(self, project=None, domain=None, defaults=False):
+        return self.delete(self._quota_path(project, domain, defaults))
+
+    def support_bundle_create(self, body):
+        return self.post("/v1/support-bundles", body)
+
+    def support_bundle_show(self, bundle_id):
+        return self.get(f"/v1/support-bundles/{_path_id(bundle_id)}")
+
+    def support_bundle_archive(self, bundle_id, handle):
+        return self.download(
+            f"/v1/support-bundles/{_path_id(bundle_id)}/archive", handle)

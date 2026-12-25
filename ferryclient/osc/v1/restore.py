@@ -9,21 +9,14 @@
 
 from ferryclient.osc.v1 import base
 
-COLUMNS = ("id", "point_id", "mode", "state", "source_tier",
+COLUMNS = ("id", "backup_id", "mode", "state", "source_tier",
            "estimated_restore_seconds", "actual_restore_seconds")
 
-ATTACH_COLUMNS = ("id", "point_id", "state", "device", "created_at")
+ATTACH_COLUMNS = ("id", "backup_id", "state", "device", "created_at")
 
 MODES = ["volume", "instance", "in_place", "bucket"]
 
 TIERS = ["chunk", "rbd"]
-
-
-def _listed(values):
-    out = []
-    for value in values or []:
-        out.extend(item.strip() for item in value.split(",") if item.strip())
-    return out
 
 
 class ListRestore(base.FerryLister):
@@ -31,24 +24,26 @@ class ListRestore(base.FerryLister):
 
     def get_parser(self, prog_name):
         parser = super().get_parser(prog_name)
-        parser.add_argument("--point", metavar="<point>", dest="point_id",
-                            help="only restores of this point")
-        parser.add_argument("--state", metavar="<state>")
-        parser.add_argument("--limit", type=int)
+        parser.add_argument("--backup", metavar="<backup>", dest="backup_id",
+                            help="only restores of this backup")
+        parser.add_argument("--status", metavar="<status>",
+                            help="only restores in this status, e.g. running "
+                                 "or error")
+        parser.add_argument("--limit", type=int,
+                            help="maximum restores returned")
         parser.add_argument("--project", metavar="<project>",
                             dest="project_id",
-                            help="another project's restores (operator; needs a "
-                                 "system-scoped token)")
+                            help="filter by project (operator)")
         return parser
 
     def take_action(self, parsed_args):
         restores = self.app_client.restore_list(
-            point_id=parsed_args.point_id,
-            state=parsed_args.state,
+            backup_id=parsed_args.backup_id,
+            state=parsed_args.status,
             limit=parsed_args.limit,
             project_id=parsed_args.project_id,
         )
-        return COLUMNS, base.rows(restores, COLUMNS, parsed_args)
+        return base.listing(restores, COLUMNS, parsed_args)
 
 
 class ShowRestore(base.FerryShowOne):
@@ -68,95 +63,84 @@ class EstimateRestore(base.FerryShowOne):
 
     def get_parser(self, prog_name):
         parser = super().get_parser(prog_name)
-        parser.add_argument("--point", metavar="<point>", dest="point_id",
-                            required=True, help="point to estimate")
+        parser.add_argument("--backup", metavar="<backup>", dest="backup_id",
+                            required=True, help="backup to estimate")
         return parser
 
     def take_action(self, parsed_args):
         return base.show(self.app_client.restore_estimate(
-            point_id=parsed_args.point_id), parsed_args)
+            backup_id=parsed_args.backup_id), parsed_args)
 
 
 class CreateRestore(base.FerryShowOne):
-    """Start a restore of a point.
+    """Start a restore of a backup.
 
-    ``volume`` and ``instance`` create a new resource, and only they can give
-    it a different shape: ``--disks`` for either, ``--flavor``,
-    ``--networks``, ``--key-name`` and ``--security-groups`` for ``instance``
-    alone. ``bucket`` restores an object namespace into a new bucket.
-    ``in_place`` overwrites an existing resource, which destroys whatever is
-    currently there. It is the one mode that can lose data if aimed at the
-    wrong point, and is never a default.
+    ``volume`` and ``instance`` create a new resource, reshaped by ``--disk``
+    for either and by ``--flavor``, ``--network``, ``--key-name`` and
+    ``--security-group`` for ``instance`` alone. ``bucket`` restores an
+    object namespace into a new bucket. ``in_place`` overwrites the existing
+    resource and destroys whatever is there, and is not the default.
     """
 
     def get_parser(self, prog_name):
         parser = super().get_parser(prog_name)
-        parser.add_argument("--point", metavar="<point>", dest="point_id",
+        parser.add_argument("--backup", metavar="<backup>", dest="backup_id",
                             required=True,
-                            help="point to restore (required)")
+                            help="backup to restore (required)")
         parser.add_argument("--mode", metavar="<mode>", default="volume",
                             choices=MODES,
-                            help="volume or instance build a new resource, "
-                                 "bucket a new bucket, in_place overwrites the "
-                                 "existing resource (default: volume)")
+                            help="volume, instance, bucket or in_place "
+                                 "(default: volume)")
         parser.add_argument("--name", metavar="<name>",
-                            help="name for the resource this creates; for "
-                                 "mode bucket, the new bucket, which must not "
-                                 "already exist")
+                            help="name of the new resource, or of a new bucket "
+                                 "that must not exist")
         parser.add_argument("--volume-type", metavar="<type>",
                             help="volume type for restored volumes")
         parser.add_argument("--availability-zone", metavar="<az>",
                             help="target availability zone")
         parser.add_argument("--tier", metavar="<tier>", choices=TIERS,
-                            help="restore from this tier, chunk or rbd, "
-                                 "instead of the fastest available source")
+                            help="source tier, chunk or rbd, default the "
+                                 "fastest available")
         parser.add_argument("--flavor", metavar="<flavor>",
                             help="restore as new on a different flavor (mode "
                                  "instance)")
-        parser.add_argument("--networks", metavar="<network,...>",
-                            action="append",
-                            help="restore as new onto these networks: one for "
-                                 "every port, or one per port in order (mode "
-                                 "instance; comma-separated, repeatable)")
+        parser.add_argument("--network", metavar="<network>",
+                            action="append", dest="networks",
+                            help="network name or id, for every port or one per "
+                                 "port (repeatable)")
         parser.add_argument("--key-name", metavar="<key-pair>",
                             help="restore as new with a different key pair "
                                  "(mode instance)")
-        parser.add_argument("--security-groups", metavar="<group,...>",
-                            action="append",
-                            help="restore as new behind these security "
-                                 "groups, by name or id (mode instance; "
-                                 "comma-separated, repeatable)")
-        parser.add_argument("--disks", metavar="<resource-id,...>",
-                            action="append",
-                            help="restore only these disks of the point, by "
-                                 "resource id (mode volume or instance; "
-                                 "comma-separated, repeatable)")
+        parser.add_argument("--security-group", metavar="<group>",
+                            action="append", dest="security_groups",
+                            help="security group by name or id, mode instance "
+                                 "(repeatable)")
+        parser.add_argument("--disk", metavar="<resource-id>",
+                            action="append", dest="disks",
+                            help="restore only this disk, mode volume or "
+                                 "instance (repeatable)")
         parser.add_argument("--target-project", metavar="<project>",
                             dest="target_project_id",
-                            help="restore into another project (operator; needs a "
-                                 "system-scoped token)")
+                            help="restore into another project (operator)")
         parser.add_argument("--mapping-profile", metavar="<profile>",
-                            help="recovery profile, by name, that translates "
-                                 "flavors, networks and volume types for a "
-                                 "point another cloud wrote")
+                            help="mapping profile, by name, for a backup "
+                                 "another cloud wrote")
         parser.add_argument("--confirm-unresolved", metavar="<element>",
                             action="append",
-                            help="accept an element the recovery profile "
-                                 "could not map, as element or element:source "
-                                 "(repeatable)")
+                            help="accept an unmapped element, as "
+                                 "element[:source] (repeatable)")
         parser.add_argument("--property", metavar="<key=value>",
                             action="append", dest="properties",
                             help="metadata on the created resource "
                                  "(repeatable)")
         parser.add_argument("--acknowledge-partial", action="store_true",
-                            help="proceed even though the point does not "
-                                 "cover every resource it was meant to")
+                            help="restore even though the backup is partial")
         parser.add_argument("--wait", action="store_true",
                             help="wait for the restore to finish")
         return parser
 
     def take_action(self, parsed_args):
-        body = {"point_id": parsed_args.point_id, "mode": parsed_args.mode}
+        body = {"backup_id": parsed_args.backup_id, "mode": parsed_args.mode}
         for key, value in (
             ("name", parsed_args.name),
             ("volume_type", parsed_args.volume_type),
@@ -167,9 +151,9 @@ class CreateRestore(base.FerryShowOne):
             ("confirm_unresolved", parsed_args.confirm_unresolved),
             ("flavor", parsed_args.flavor),
             ("key_name", parsed_args.key_name),
-            ("networks", _listed(parsed_args.networks)),
-            ("security_groups", _listed(parsed_args.security_groups)),
-            ("resource_ids", _listed(parsed_args.disks)),
+            ("networks", parsed_args.networks),
+            ("security_groups", parsed_args.security_groups),
+            ("resource_ids", parsed_args.disks),
         ):
             if value:
                 body[key] = value
@@ -180,6 +164,7 @@ class CreateRestore(base.FerryShowOne):
         result = self.app_client.restore_create(body)
         if parsed_args.wait:
             base.wait_for_job(self.app_client, result.get("job_id"))
+            result = base.wait_for_restore(self.app_client, result["id"])
         return base.show(result, parsed_args)
 
 
@@ -188,40 +173,40 @@ class ListAttachment(base.FerryLister):
 
     def get_parser(self, prog_name):
         parser = super().get_parser(prog_name)
-        parser.add_argument("--point", metavar="<point>", dest="point_id")
-        parser.add_argument("--limit", type=int)
+        parser.add_argument("--backup", metavar="<backup>", dest="backup_id",
+                            help="only attachments of this backup")
+        parser.add_argument("--limit", type=int,
+                            help="maximum attachments returned")
         parser.add_argument("--project", metavar="<project>",
                             dest="project_id",
-                            help="another project's attachments (operator; needs a "
-                                 "system-scoped token)")
+                            help="filter by project (operator)")
         return parser
 
     def take_action(self, parsed_args):
         attachments = self.app_client.attachment_list(
-            point_id=parsed_args.point_id, limit=parsed_args.limit,
+            backup_id=parsed_args.backup_id, limit=parsed_args.limit,
             project_id=parsed_args.project_id)
-        return ATTACH_COLUMNS, base.rows(attachments, ATTACH_COLUMNS, parsed_args)
+        return base.listing(attachments, ATTACH_COLUMNS, parsed_args)
 
 
 class CreateAttachment(base.FerryShowOne):
     """Attach one disk of a backup read-only to a running instance.
 
-    The point is to get at a few files without rehydrating the whole image.
     The attachment detaches and cleans itself up when its --ttl runs out.
     """
 
     def get_parser(self, prog_name):
         parser = super().get_parser(prog_name)
-        parser.add_argument("--point", metavar="<point>", dest="point_id",
-                            required=True, help="point to attach (required)")
+        parser.add_argument("--backup", metavar="<backup>", dest="backup_id",
+                            required=True, help="backup to attach (required)")
         parser.add_argument("--instance", metavar="<instance>",
                             dest="target_instance_id", required=True,
                             help="running instance to attach it to "
                                  "(required)")
         parser.add_argument("--disk", metavar="<resource-id>",
                             dest="resource_id",
-                            help="which disk of a multi-disk point to attach, "
-                                 "by resource id; default the root disk")
+                            help="disk to attach by resource id, default the "
+                                 "root disk")
         parser.add_argument("--device", metavar="<device>",
                             help="guest device name, e.g. /dev/vdb")
         parser.add_argument("--ttl", metavar="<duration>", default="4h",
@@ -232,7 +217,7 @@ class CreateAttachment(base.FerryShowOne):
         return parser
 
     def take_action(self, parsed_args):
-        body = {"point_id": parsed_args.point_id,
+        body = {"backup_id": parsed_args.backup_id,
                 "target_instance_id": parsed_args.target_instance_id,
                 "expires_in": parsed_args.ttl}
         if parsed_args.resource_id:
@@ -250,7 +235,8 @@ class DeleteAttachment(base.FerryCommand):
 
     def get_parser(self, prog_name):
         parser = super().get_parser(prog_name)
-        parser.add_argument("attachment", metavar="<attachment>", nargs="+")
+        parser.add_argument("attachment", metavar="<attachment>", nargs="+",
+                            help="attachment id")
         return parser
 
     def take_action(self, parsed_args):

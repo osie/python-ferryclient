@@ -12,17 +12,16 @@ COLUMNS = ("id", "scope", "target_id", "reason", "placed_by", "placed_at",
 
 
 class CreateLegalHold(base.FerryShowOne):
-    """Hold a point, a plan or a project beyond its retention (operator).
+    """Hold a backup, a plan or a project beyond its retention (operator).
 
-    Expiry skips what a hold covers whatever its expiry date says, so "keep
-    everything about this project until the lawyers say otherwise" is one call
-    rather than a policy edit. The same hand lifts it.
+    Expiry skips anything a hold covers, whatever its expiry date. The hold
+    stays until ``openstack backup legal hold delete`` lifts it.
     """
 
     def get_parser(self, prog_name):
         parser = super().get_parser(prog_name)
         scope = parser.add_mutually_exclusive_group(required=True)
-        scope.add_argument("--point", metavar="<point>",
+        scope.add_argument("--backup", metavar="<backup>",
                            help="hold one backup, by id")
         scope.add_argument("--plan", metavar="<plan>",
                            help="hold every backup of a plan, by name or id")
@@ -33,8 +32,8 @@ class CreateLegalHold(base.FerryShowOne):
         return parser
 
     def take_action(self, parsed_args):
-        if parsed_args.point:
-            scope, target = "point", parsed_args.point
+        if parsed_args.backup:
+            scope, target = "backup", parsed_args.backup
         elif parsed_args.plan:
             scope = "plan"
             target = self.app_client.plan_find(parsed_args.plan)
@@ -51,16 +50,15 @@ class ListLegalHold(base.FerryLister):
     def get_parser(self, prog_name):
         parser = super().get_parser(prog_name)
         parser.add_argument("--scope", metavar="<scope>",
-                            choices=["point", "plan", "project"],
-                            help="point, plan or project")
+                            choices=["backup", "plan", "project"],
+                            help="backup, plan or project")
         parser.add_argument("--target", metavar="<id>", dest="target_id",
-                            help="holds on this point, plan or project")
+                            help="holds on this backup, plan or project")
         parser.add_argument("--project", metavar="<project>",
                             dest="project_id",
                             help="holds whose blast radius is this project")
         parser.add_argument("--include-lifted", action="store_true",
-                            help="holds already lifted as well; the default is "
-                                 "only what is still held")
+                            help="include holds already lifted")
         parser.add_argument("--limit", type=int,
                             help="maximum holds returned")
         return parser
@@ -73,14 +71,14 @@ class ListLegalHold(base.FerryLister):
             active="false" if parsed_args.include_lifted else None,
             limit=parsed_args.limit,
         )
-        return COLUMNS, base.rows(holds, COLUMNS, parsed_args)
+        return base.listing(holds, COLUMNS, parsed_args)
 
 
 class DeleteLegalHold(base.FerryCommand):
     """Lift one or more legal holds (operator).
 
-    Lifting does not delete anything: the points go back to expiring on the
-    dates their policy gave them, which for a held point may be immediately.
+    Lifting does not delete anything: the backups go back to expiring on the
+    dates their policy gave them, which for a held backup may be immediately.
     """
 
     def get_parser(self, prog_name):

@@ -9,7 +9,7 @@
 
 from ferryclient.osc.v1 import base
 
-COLUMNS = ("id", "name", "role", "state", "custody", "custody_epoch",
+COLUMNS = ("id", "name", "role", "state", "workload", "epoch",
            "active_run_id", "member_count", "created_at")
 RUN_COLUMNS = ("id", "operation", "mode", "state", "phase", "started_at",
                "finished_at")
@@ -26,15 +26,14 @@ class ListGroup(base.FerryLister):
 
     def get_parser(self, prog_name):
         parser = super().get_parser(prog_name)
-        parser.add_argument("--limit", type=int)
+        parser.add_argument("--limit", type=int,
+                            help="maximum groups returned")
         parser.add_argument("--project", metavar="<project>",
                             dest="project_id",
-                            help="another project's groups (operator; needs a "
-                                 "system-scoped token)")
+                            help="filter by project (operator)")
         parser.add_argument("--role", metavar="<role>", choices=ROLES,
-                            help="only groups created here (primary) or only "
-                                 "recoveries of another region's groups "
-                                 "(recovery)")
+                            help="primary (created here) or recovery (another "
+                                 "region's group)")
         return parser
 
     def take_action(self, parsed_args):
@@ -43,7 +42,7 @@ class ListGroup(base.FerryLister):
             role=parsed_args.role)
         groups = [dict(g, member_count=len(g.get("members") or []))
                   for g in groups]
-        return COLUMNS, base.rows(groups, COLUMNS, parsed_args)
+        return base.listing(groups, COLUMNS, parsed_args)
 
 
 class ShowGroup(base.FerryShowOne):
@@ -62,15 +61,12 @@ class ShowGroup(base.FerryShowOne):
 class CreateGroup(base.FerryShowOne):
     """Create a protection group.
 
-    A group is the unit of failover: its instances come back together and to
-    a consistent moment, in the boot order given, which is what makes it
-    different from a set of unrelated plans that happen to run at the same
-    time.
-
-    A group is created under a protection policy, and that policy's recovery
-    section is the group's promise: the site it recovers to, the rung, and
-    the recovery objectives. Every member must already be protected by a plan
-    under that policy.
+    A group is the unit of failover: its instances recover together, to one
+    consistent moment, in the boot order given. The policy's recovery section
+    sets the site, the recovery tier and the objectives, and every member must
+    already be under a plan with that policy. --network-map maps a network in
+    the recovery region's backup to one here for a failback that rebuilds a
+    member whose original is gone, and a failover uses the registration's map.
     """
 
     def get_parser(self, prog_name):
@@ -78,21 +74,15 @@ class CreateGroup(base.FerryShowOne):
         parser.add_argument("name", metavar="<name>", help="group name")
         parser.add_argument("--policy", metavar="<policy>", dest="policy_id",
                             required=True,
-                            help="protection policy, by name or id, whose "
-                                 "recovery section is the group's promise. "
-                                 "Every member must already be under a plan "
-                                 "with this policy")
+                            help="protection policy, by name or id, that every "
+                                 "member's plan uses")
         parser.add_argument("--instance", metavar="<instance>",
                             action="append", dest="instances", required=True,
-                            help="instance to include (repeatable). Boot "
-                                 "order follows the order given, which is the "
-                                 "order they come back in")
+                            help="instance to include, in boot order "
+                                 "(repeatable)")
         parser.add_argument("--network-map", metavar="<from=to>",
                             action="append", dest="network_map",
-                            help="network in the recovery region's point to "
-                                 "network here, read only by a failback that "
-                                 "rebuilds a member whose original is gone; a "
-                                 "failover uses the registration's map "
+                            help="network map used only by a failback rebuild "
                                  "(repeatable)")
         return parser
 
@@ -107,20 +97,84 @@ class CreateGroup(base.FerryShowOne):
             "members": members,
         }
         if parsed_args.network_map:
-            body["network_map"] = base.parse_properties(parsed_args.network_map)
+            body["network_map"] = base.parse_properties(
+                parsed_args.network_map, flag="--network-map")
         return base.show(self.app_client.group_create(body), parsed_args)
+
+
+class SetGroup(base.FerryShowOne):
+    """Change a protection group or a recovery registration.
+
+    --instance replaces the members, in boot order. A recovery registration
+    takes the mapping profile, test profile, test cadence and accepted gaps.
+    """
+
+    def get_parser(self, prog_name):
+        parser = super().get_parser(prog_name)
+        parser.add_argument("group", metavar="<group>",
+                            help="group, by name or id")
+        parser.add_argument("--name", metavar="<name>", help="new group name")
+        parser.add_argument("--policy", metavar="<policy>", dest="policy_id",
+                            help="protection policy, by name or id")
+        parser.add_argument("--instance", metavar="<instance>",
+                            action="append", dest="instances",
+                            help="member instance, in boot order, replacing "
+                                 "the members (repeatable)")
+        parser.add_argument("--network-map", metavar="<from=to>",
+                            action="append", dest="network_map",
+                            help="network map, replacing the map (repeatable)")
+        parser.add_argument("--mapping-profile", metavar="<profile>",
+                            help="mapping profile, by name or id")
+        parser.add_argument("--test-profile", metavar="<test-profile>",
+                            dest="test_profile_id",
+                            help="test profile, by name or id")
+        parser.add_argument("--test-every", metavar="<duration>",
+                            help="test cadence, e.g. 720h")
+        parser.add_argument("--accept-gap", metavar="<element>",
+                            action="append", dest="accept_gaps",
+                            help="unmapped element to accept, replacing the "
+                                 "list (repeatable)")
+        return parser
+
+    def take_action(self, parsed_args):
+        client = self.app_client
+        body = {}
+        if parsed_args.name:
+            body["name"] = parsed_args.name
+        if parsed_args.policy_id:
+            body["policy_id"] = client.policy_find(parsed_args.policy_id)
+        if parsed_args.instances:
+            body["members"] = [
+                {"instance_id": instance, "boot_order": order}
+                for order, instance in enumerate(parsed_args.instances)]
+        if parsed_args.network_map:
+            body["network_map"] = base.parse_properties(
+                parsed_args.network_map, flag="--network-map")
+        if parsed_args.mapping_profile:
+            body["mapping_profile_id"] = client.mapping_profile_find(
+                parsed_args.mapping_profile)
+        if parsed_args.test_profile_id:
+            body["test_profile_id"] = client.test_profile_find(
+                parsed_args.test_profile_id)
+        if parsed_args.test_every:
+            body["test_every"] = parsed_args.test_every
+        if parsed_args.accept_gaps:
+            body["accept_gaps"] = parsed_args.accept_gaps
+        if not body:
+            raise SystemExit("no change requested")
+        return base.show(client.group_update(parsed_args.group, body),
+                         parsed_args)
 
 
 class RegisterGroup(base.FerryShowOne):
     """Register this region's recovery of another region's group (operator).
 
-    The group's members, boot order and promise come from the group document
-    its home wrote into a repository this region reads; ``openstack backup
-    recovery group list`` shows the ones read so far. Registering binds every
-    member to the target project, with a standby in ``--standby-pool`` when
-    the group's policy promises the warm rung, and follows the document as
-    members are added at home. A member already bound to another project is
-    refused with ``binding_conflict``.
+    Members, boot order and promise come from the group document its home
+    wrote to a repository this region reads (``openstack backup repository
+    group list``). Every member is bound to the target project, with a standby
+    in ``--standby-pool`` for a warm group, and members added at home follow.
+    A member already bound to another project is refused with
+    ``binding_conflict``.
     """
 
     def get_parser(self, prog_name):
@@ -132,43 +186,42 @@ class RegisterGroup(base.FerryShowOne):
                             help="repository the group's document was read "
                                  "from, by name or id")
         parser.add_argument("--origin-cloud", metavar="<cloud>",
-                            help="cloud that wrote the document; refused if "
-                                 "the document names another")
+                            help="cloud that wrote the document, refused if "
+                                 "the document differs")
         parser.add_argument("--target-project", metavar="<project>",
                             required=True,
                             help="project here the group recovers into")
         parser.add_argument("--target-domain", metavar="<domain>",
-                            help="domain of the target project; needed only "
-                                 "when the service cannot look the project up")
+                            help="domain of the target project, if the service "
+                                 "cannot look it up")
         parser.add_argument("--policy", metavar="<policy>", dest="policy_id",
                             required=True,
-                            help="this region's policy, by name or id, whose "
-                                 "recovery site is the group's home")
+                            help="local policy, by name or id, whose recovery "
+                                 "site is the group's home")
         parser.add_argument("--name", metavar="<name>",
-                            help="name here; defaults to the group's name")
+                            help="name here, default the group's name")
         parser.add_argument("--mapping-profile", metavar="<profile>",
-                            help="recovery profile, by name or id, that "
-                                 "translates the home's flavors and networks")
-        parser.add_argument("--bubble-policy", metavar="<bubble-policy>",
-                            dest="bubble_policy_id",
-                            help="bubble policy, by name or id, tests of the "
-                                 "group run in")
+                            help="mapping profile for the home's flavors and "
+                                 "networks, by name or id")
+        parser.add_argument("--test-profile", metavar="<test-profile>",
+                            dest="test_profile_id",
+                            help="test profile, by name or id, the group's "
+                                 "tests run under")
         parser.add_argument("--test-every", metavar="<duration>",
-                            help="test cadence, e.g. 720h; defaults to the "
-                                 "cadence the group's policy promised")
+                            help="test cadence, e.g. 720h, default the "
+                                 "cadence the policy promised")
         parser.add_argument("--standby-pool", metavar="<pool>",
-                            help="pool the members' standbys live in; "
+                            help="pool the members' standbys live in, "
                                  "required for a warm group")
         parser.add_argument("--standby-site", metavar="<site>",
-                            help="site the standbys live at, by name or id; "
-                                 "defaults to this cloud's own")
+                            help="site the standbys live at, by name or id, "
+                                 "default this cloud's")
         parser.add_argument("--standby-prefix", metavar="<prefix>",
                             help="prefix for the standbys' image names")
         parser.add_argument("--accept-gap", metavar="<element>",
                             action="append", dest="accept_gaps",
-                            help="unresolved mapping element a recovery may "
-                                 "leave unmapped, e.g. network:net-1 "
-                                 "(repeatable)")
+                            help="unmapped element to accept, e.g. "
+                                 "network:net-1 (repeatable)")
         parser.add_argument("--network-map", metavar="<from=to>",
                             action="append", dest="network_map",
                             help="home network to network here (repeatable)")
@@ -178,19 +231,18 @@ class RegisterGroup(base.FerryShowOne):
         if (parsed_args.standby_site or parsed_args.standby_prefix) and \
                 not parsed_args.standby_pool:
             raise SystemExit("--standby-site and --standby-prefix need "
-                             "--standby-pool; without a pool there is no "
-                             "standby for them to describe")
+                             "--standby-pool")
         client = self.app_client
         profile = None
         if parsed_args.mapping_profile:
-            profile = client.recovery_profile_find(parsed_args.mapping_profile)
+            profile = client.mapping_profile_find(parsed_args.mapping_profile)
         site = None
         if parsed_args.standby_site:
             site = client.site_find(parsed_args.standby_site)
-        bubble_policy = None
-        if parsed_args.bubble_policy_id:
-            bubble_policy = client.bubble_policy_find(
-                parsed_args.bubble_policy_id)
+        test_profile = None
+        if parsed_args.test_profile_id:
+            test_profile = client.test_profile_find(
+                parsed_args.test_profile_id)
         return base.show(client.group_register(
             client.repository_find(parsed_args.repository),
             parsed_args.group_uid,
@@ -200,7 +252,7 @@ class RegisterGroup(base.FerryShowOne):
             name=parsed_args.name,
             target_domain_id=parsed_args.target_domain,
             mapping_profile_id=profile,
-            bubble_policy_id=bubble_policy,
+            test_profile_id=test_profile,
             test_every=parsed_args.test_every,
             standby_pool=parsed_args.standby_pool,
             standby_site_id=site,
@@ -246,24 +298,19 @@ class ListGroupMirror(base.FerryLister):
 
     def take_action(self, parsed_args):
         mirror = self.app_client.group_mirror(parsed_args.group) or {}
-        return MIRROR_COLUMNS, base.rows(mirror.get("images") or [],
-                                         MIRROR_COLUMNS, parsed_args)
+        return base.listing(mirror.get("images") or [], MIRROR_COLUMNS,
+                            parsed_args)
 
 
-class ArmGroup(base.FerryShowOne):
-    """Give this region a standing delegation to act in the group's project.
+class CreateGroupDelegation(base.FerryShowOne):
+    """Create the delegation this region uses to act in the group's project.
 
-    A recover builds servers and volumes in the group's project, and a
-    failback at home starts or rebuilds them there; both act through the
-    delegation a member of the project gives here. A release, a resync, a
-    retire and a test do not use it. Arming again replaces the previous
-    delegation.
-
-    Arm with a token scoped to the group's project, issued to a member of it.
-    A system-scoped token is refused (403), and a token scoped to another
-    project does not find the group (404). The alternative to arming is an
-    operator granting this region's service user a role in the project;
-    readiness says which of the two a run would use.
+    A recover, and a failback at home, build or start servers in the group's
+    project through this delegation, and creating it again replaces it. A
+    release, a resync, a cleanup and a test do not use it. Create it with a
+    token scoped to the group's project and issued to a member of it (a
+    system-scoped token gets 403), or have an operator grant this region's
+    service user a role in the project instead.
     """
 
     def get_parser(self, prog_name):
@@ -271,17 +318,17 @@ class ArmGroup(base.FerryShowOne):
         parser.add_argument("group", metavar="<group>",
                             help="group, by name or id")
         parser.add_argument("--expires-in", metavar="<duration>",
-                            help="how long the delegation lasts, from 1h to "
-                                 "8784h; 90 days when not given")
+                            help="how long the delegation lasts, 1h to 8784h, "
+                                 "default 90 days")
         return parser
 
     def take_action(self, parsed_args):
-        return base.show(self.app_client.group_arm(
+        return base.show(self.app_client.group_delegation_create(
             parsed_args.group, expires_in=parsed_args.expires_in), parsed_args)
 
 
-class DisarmGroup(base.FerryCommand):
-    """Withdraw the delegation a group was armed with."""
+class DeleteGroupDelegation(base.FerryCommand):
+    """Remove the group's delegation."""
 
     def get_parser(self, prog_name):
         parser = super().get_parser(prog_name)
@@ -290,7 +337,7 @@ class DisarmGroup(base.FerryCommand):
         return parser
 
     def take_action(self, parsed_args):
-        self.app_client.group_disarm(parsed_args.group)
+        self.app_client.group_delegation_delete(parsed_args.group)
 
 
 class DeleteGroup(base.FerryCommand):
@@ -298,7 +345,7 @@ class DeleteGroup(base.FerryCommand):
 
     A recovery registration whose runs built servers, volumes, ports or
     floating addresses here and kept them is refused while they are still
-    held: retire it first, or fail it back and then retire it where the
+    held: clean it up first, or fail it back and then clean it up where the
     workload runs here. --keep-resources deletes it anyway and leaves them
     to the project as they are.
     """
@@ -308,9 +355,8 @@ class DeleteGroup(base.FerryCommand):
         parser.add_argument("group", metavar="<group>", nargs="+",
                             help="group, by name or id")
         parser.add_argument("--keep-resources", action="store_true",
-                            help="delete a recovery registration even though "
-                                 "objects its runs built are still held, "
-                                 "leaving them to the project (operator)")
+                            help="delete a registration whose runs still hold "
+                                 "resources (operator)")
         return parser
 
     def take_action(self, parsed_args):
@@ -321,8 +367,8 @@ class DeleteGroup(base.FerryCommand):
 
 def _require_dr(client):
     caps = client.capabilities() or {}
-    if caps.get("dr") is not True:
-        raise SystemExit(caps.get("dr_reason")
+    if caps.get("disaster_recovery") is not True:
+        raise SystemExit(caps.get("disaster_recovery_reason")
                          or "failover is not available on this cloud")
 
 
@@ -339,8 +385,8 @@ def _plan_member_line(member):
     who = member.get("instance_id") or "-"
     if member.get("name"):
         who = f"{member['name']} ({who})"
-    line = f"{member.get('boot_order', '-')} {who}: point " \
-           f"{member.get('point_id') or '-'}"
+    line = f"{member.get('boot_order', '-')} {who}: backup " \
+           f"{member.get('backup_id') or '-'}"
     if member.get("recovery_point_at"):
         line += f" at {member['recovery_point_at']}"
     if member.get("partial"):
@@ -403,7 +449,7 @@ class ReleaseGroup(base.FerryShowOne):
     """Release a protection group where it runs: stop it, take its last copy and hand it over.
 
     The members' plans pause, each instance is locked and stopped, a final
-    point of each is taken and copied, and the release record the recovery
+    backup of each is taken and copied, and the release record the recovery
     region verifies is written. Until that record is written, a failure
     starts the instances again and resumes the plans.
     """
@@ -415,21 +461,19 @@ class ReleaseGroup(base.FerryShowOne):
         parser.add_argument("--reason", metavar="<reason>",
                             help="why the group is released, recorded with "
                                  "the run")
-        parser.add_argument("--override-recovery-readiness",
-                            action="store_true",
-                            help="release even without a fresh readiness "
-                                 "report from the recovery region (operator)")
+        parser.add_argument("--force", action="store_true",
+                            help="release without a fresh recovery-region "
+                                 "readiness report (operator)")
         parser.add_argument("--dry-run", action="store_true",
-                            help="show what the release would stop and the "
-                                 "recovery region's last report, and start "
-                                 "nothing")
+                            help="show what would stop and the recovery "
+                                 "region's last report")
         return parser
 
     def take_action(self, parsed_args):
         _require_dr(self.app_client)
         return _run_or_plan(self.app_client.group_release(
             parsed_args.group, reason=parsed_args.reason,
-            override_recovery_readiness=parsed_args.override_recovery_readiness,
+            override_recovery_readiness=parsed_args.force,
             dry_run=parsed_args.dry_run), parsed_args)
 
 
@@ -439,10 +483,9 @@ class RecoverGroup(base.FerryShowOne):
     At the group's home a planned recover is the failback: each member
     returns to its original instance, copying only what changed where it
     can, and the recover refuses if an original was written after it was
-    released. --overwrite-diverged (operator) comes home anyway: each
-    diverged original is stopped, kept as a divergence point, and written
-    over in full. An unplanned recover at home takes the originals back as
-    they are.
+    released. --overwrite (operator) comes home anyway: each diverged
+    original is stopped, kept as a divergence backup, and written over in
+    full. An unplanned recover at home takes the originals back as they are.
     """
 
     def get_parser(self, prog_name):
@@ -451,31 +494,27 @@ class RecoverGroup(base.FerryShowOne):
                             help="group, by name or id")
         parser.add_argument("--mode", metavar="<mode>", choices=RECOVER_MODES,
                             required=True,
-                            help="planned, after a release the recovery "
-                                 "region can verify, or unplanned (operator)")
-        parser.add_argument("--confirm-primary-may-be-serving-writes",
-                            "--confirm", action="store_true", dest="confirm",
-                            help="acknowledge that the other region may "
-                                 "still be serving writes; required for "
-                                 "--mode unplanned")
+                            help="planned (after a verifiable release) or "
+                                 "unplanned (operator)")
+        parser.add_argument("--confirm", action="store_true",
+                            help="accept that the other region may serve "
+                                 "writes, required for unplanned")
         parser.add_argument("--wait-for-release", metavar="<duration>",
                             help="planned only: wait up to this long, at most "
-                                 "30m, for the release to be verifiable")
+                                 "30m, for the release")
         parser.add_argument("--recovery-point", metavar="<choice>",
                             choices=RECOVERY_POINTS,
-                            help="aligned, the default: every member at the "
-                                 "newest instant they all hold a point for; "
-                                 "newest: each member's own newest point")
-        parser.add_argument("--max-point-age", metavar="<duration>",
-                            help="refuse the recover if any member's recovery "
-                                 "point is older than this, e.g. 2h")
-        parser.add_argument("--overwrite-diverged", action="store_true",
-                            help="planned failback only (operator): come home "
-                                 "over originals that diverged, keeping what "
-                                 "each holds as a divergence point first")
+                            help="aligned (default, one common instant) or "
+                                 "newest (per member)")
+        parser.add_argument("--max-recovery-point-age", metavar="<duration>",
+                            help="refuse if any member's recovery point is "
+                                 "older than this, e.g. 2h")
+        parser.add_argument("--overwrite", action="store_true",
+                            help="overwrite diverged originals, keeping "
+                                 "divergence backups (operator)")
         parser.add_argument("--dry-run", action="store_true",
-                            help="show the plan, member by member, with the "
-                                 "point each recovers to, and start nothing")
+                            help="show each member and the backup it would "
+                                 "recover to")
         parser.add_argument("--reason", metavar="<reason>",
                             help="why the group is recovered, recorded with "
                                  "the run")
@@ -483,56 +522,49 @@ class RecoverGroup(base.FerryShowOne):
 
     def take_action(self, parsed_args):
         if parsed_args.mode == "unplanned" and not parsed_args.confirm:
+            raise SystemExit("an unplanned recover needs --confirm")
+        if parsed_args.overwrite and parsed_args.mode != "planned":
             raise SystemExit(
-                "an unplanned recover needs "
-                "--confirm-primary-may-be-serving-writes: the other region "
-                "may still be serving writes, and recovering here while it "
-                "is would split the data in two")
-        if parsed_args.overwrite_diverged and parsed_args.mode != "planned":
-            raise SystemExit(
-                "--overwrite-diverged applies only to a planned failback at "
-                "the group's home")
+                "--overwrite applies only to a planned failback at the "
+                "group's home")
         _require_dr(self.app_client)
         resp = self.app_client.group_recover(
             parsed_args.group, parsed_args.mode, confirm=parsed_args.confirm,
             reason=parsed_args.reason,
             wait_for_release=parsed_args.wait_for_release,
             recovery_point=parsed_args.recovery_point,
-            max_point_age=parsed_args.max_point_age,
-            overwrite_diverged=parsed_args.overwrite_diverged,
+            max_recovery_point_age=parsed_args.max_recovery_point_age,
+            overwrite_diverged=parsed_args.overwrite,
             dry_run=parsed_args.dry_run)
         return _run_or_plan(resp, parsed_args)
 
 
 class TestGroup(base.FerryShowOne):
-    """Test a protection group's recovery in an isolated bubble, then tear it down."""
+    """Test a protection group's recovery on an isolated test network, then delete it."""
 
     def get_parser(self, prog_name):
         parser = super().get_parser(prog_name)
         parser.add_argument("group", metavar="<group>",
                             help="group, by name or id")
-        parser.add_argument("--bubble-policy", metavar="<bubble-policy>",
-                            dest="bubble_policy_id",
-                            help="bubble policy, by name or id, the test runs "
-                                 "inside; defaults to the one the group's "
-                                 "registration names, and a test with neither "
-                                 "is refused")
+        parser.add_argument("--test-profile", metavar="<test-profile>",
+                            dest="test_profile_id",
+                            help="test profile, by name or id, required if "
+                                 "the registration names none")
         parser.add_argument("--dry-run", action="store_true",
-                            help="show the plan, member by member, with the "
-                                 "bubble it would be built under, and start "
-                                 "nothing")
+                            help="show each member and the test profile it "
+                                 "would be built under")
         parser.add_argument("--reason", metavar="<reason>",
                             help="why the test is run, recorded with the run")
         return parser
 
     def take_action(self, parsed_args):
         _require_dr(self.app_client)
-        bubble_policy = None
-        if parsed_args.bubble_policy_id:
-            bubble_policy = self.app_client.bubble_policy_find(
-                parsed_args.bubble_policy_id)
+        test_profile = None
+        if parsed_args.test_profile_id:
+            test_profile = self.app_client.test_profile_find(
+                parsed_args.test_profile_id)
         resp = self.app_client.group_test(
-            parsed_args.group, bubble_policy_id=bubble_policy,
+            parsed_args.group, test_profile_id=test_profile,
             reason=parsed_args.reason, dry_run=parsed_args.dry_run)
         return _run_or_plan(resp, parsed_args)
 
@@ -541,26 +573,24 @@ class ResyncGroup(base.FerryShowOne):
     """Discard this region's divergence after backing it up (operator).
 
     The members are locked and stopped, what they wrote since the other
-    region recovered the group is kept as a backup labelled with the point it
-    diverged from, and this region becomes standby under the other region's
-    custody.
+    region recovered the group is kept as a backup labelled with the one it
+    diverged from, and this region becomes standby while the workload runs in
+    the other region.
     """
 
     def get_parser(self, prog_name):
         parser = super().get_parser(prog_name)
         parser.add_argument("group", metavar="<group>",
                             help="group, by name or id")
-        parser.add_argument("--confirm-discard-local-writes", "--confirm",
-                            action="store_true", dest="confirm",
-                            help="acknowledge that the writes made here since "
-                                 "the other region took over are discarded; "
-                                 "required")
-        parser.add_argument("--skip-divergence-point", action="store_true",
+        parser.add_argument("--confirm", action="store_true",
+                            help="accept that writes here since the takeover "
+                                 "are discarded (required)")
+        parser.add_argument("--no-divergence-backup", action="store_true",
                             help="stop the members without first backing up "
                                  "what diverged here")
         parser.add_argument("--dry-run", action="store_true",
                             help="show which members diverged and the other "
-                                 "region's record, and start nothing")
+                                 "region's record")
         parser.add_argument("--reason", metavar="<reason>",
                             help="why the group is resynced, recorded with "
                                  "the run")
@@ -568,19 +598,16 @@ class ResyncGroup(base.FerryShowOne):
 
     def take_action(self, parsed_args):
         if not parsed_args.confirm:
-            raise SystemExit(
-                "a resync needs --confirm-discard-local-writes: it stops this "
-                "region's guests and discards what they wrote after the other "
-                "region took over")
+            raise SystemExit("a resync needs --confirm")
         _require_dr(self.app_client)
         return _run_or_plan(self.app_client.group_resync(
             parsed_args.group, confirm=True, reason=parsed_args.reason,
-            skip_divergence_point=parsed_args.skip_divergence_point,
+            skip_divergence_backup=parsed_args.no_divergence_backup,
             dry_run=parsed_args.dry_run), parsed_args)
 
 
-class RetireGroup(base.FerryShowOne):
-    """Remove what a superseded recovery left in this region.
+class CleanupGroup(base.FerryShowOne):
+    """Clean up what a superseded recovery left in this region.
 
     The stopped servers are deleted and their volumes unmanaged, not
     deleted: the data stays in the storage pool and leaves the cloud's
@@ -595,22 +622,22 @@ class RetireGroup(base.FerryShowOne):
                             help="show what would be removed and start "
                                  "nothing")
         parser.add_argument("--reason", metavar="<reason>",
-                            help="why the group is retired, recorded with "
-                                 "the run")
+                            help="why the group is cleaned up, recorded "
+                                 "with the run")
         return parser
 
     def take_action(self, parsed_args):
         _require_dr(self.app_client)
-        return _run_or_plan(self.app_client.group_retire(
+        return _run_or_plan(self.app_client.group_cleanup(
             parsed_args.group, reason=parsed_args.reason,
             dry_run=parsed_args.dry_run), parsed_args)
 
 
 class AcknowledgeGroupSplitBrain(base.FerryShowOne):
-    """Keep this region's copy after a split brain; the other region must resync (system administrator).
+    """Keep this region's copy after a split brain (system administrator).
 
     Both regions ran the group. Acknowledging says this region's copy
-    survives: the group here is protected again at a newer custody epoch, and
+    survives: the group here is protected again at a newer epoch, and
     the other region refuses to run its copy until a resync there. The
     opposite choice is a resync here.
     """
@@ -619,11 +646,9 @@ class AcknowledgeGroupSplitBrain(base.FerryShowOne):
         parser = super().get_parser(prog_name)
         parser.add_argument("group", metavar="<group>",
                             help="group, by name or id")
-        parser.add_argument("--confirm-other-region-discarded", "--confirm",
-                            action="store_true", dest="confirm",
-                            help="acknowledge that the other region's copy, "
-                                 "and what it wrote since it recovered, is "
-                                 "the one discarded; required")
+        parser.add_argument("--confirm", action="store_true",
+                            help="accept that the other region's copy is "
+                                 "discarded (required)")
         parser.add_argument("--reason", metavar="<reason>",
                             help="why this region's copy is kept, recorded "
                                  "with the acknowledgement")
@@ -631,17 +656,14 @@ class AcknowledgeGroupSplitBrain(base.FerryShowOne):
 
     def take_action(self, parsed_args):
         if not parsed_args.confirm:
-            raise SystemExit(
-                "an acknowledgement needs --confirm-other-region-discarded: "
-                "the other region's copy, and what it wrote since it "
-                "recovered, is the one discarded")
+            raise SystemExit("an acknowledgement needs --confirm")
         _require_dr(self.app_client)
         resp = self.app_client.group_acknowledge(
             parsed_args.group, confirm=True, reason=parsed_args.reason) or {}
         group = resp.get("group") or {}
         return base.show({"id": group.get("id"), "state": group.get("state"),
-                          "custody": group.get("custody"),
-                          "custody_epoch": resp.get("custody_epoch"),
+                          "workload": group.get("workload"),
+                          "epoch": resp.get("epoch"),
                           "record_run_id": resp.get("record_run_id")},
                          parsed_args)
 
@@ -650,13 +672,13 @@ FAILBACK_BINDING_COLUMNS = ("member", "recovered_instance", "binding",
                             "state")
 
 
-class CreateGroupFailbackBindings(base.FerryLister):
+class CreateGroupFailbackBinding(base.FerryLister):
     """Bind the instances another region recovered back to this group's members (operator).
 
-    Run at the group's home. Each instance named in the other region's
-    recovery record is bound to the member it came from, in the group's
-    project, so this region reads the points taken of it there. Existing
-    bindings are left alone.
+    Run at the group's home. Each instance in the other region's recovery
+    record is bound to the member it came from, in the group's project, and
+    this region then reads the backups taken of it there. Existing bindings are
+    left alone.
     """
 
     def get_parser(self, prog_name):
@@ -687,8 +709,7 @@ class CreateGroupFailbackBindings(base.FerryLister):
                          "recovered_instance": binding.get(
                              "source_resource_id"),
                          "binding": binding.get("id"), "state": state})
-        return FAILBACK_BINDING_COLUMNS, base.rows(
-            rows, FAILBACK_BINDING_COLUMNS, parsed_args)
+        return base.listing(rows, FAILBACK_BINDING_COLUMNS, parsed_args)
 
 
 class ShowGroupSLA(base.FerryShowOne):
@@ -706,47 +727,44 @@ class ShowGroupSLA(base.FerryShowOne):
 
 
 class ListGroupRun(base.FerryLister):
-    """List a group's runs: releases, recovers, tests, resyncs and retires."""
+    """List a group's runs: releases, recovers, tests, resyncs and cleanups."""
 
     def get_parser(self, prog_name):
         parser = super().get_parser(prog_name)
         parser.add_argument("group", metavar="<group>",
                             help="group, by name or id")
-        parser.add_argument("--limit", type=int)
+        parser.add_argument("--limit", type=int,
+                            help="maximum runs returned")
         return parser
 
     def take_action(self, parsed_args):
         runs = self.app_client.group_runs(parsed_args.group,
                                           limit=parsed_args.limit)
-        return RUN_COLUMNS, base.rows(runs, RUN_COLUMNS, parsed_args)
+        return base.listing(runs, RUN_COLUMNS, parsed_args)
 
 
 class ShowGroupRun(base.FerryShowOne):
-    """Show one run, optionally with its journal and its ledger."""
+    """Show one run, with --long its journal and its resources."""
 
     def get_parser(self, prog_name):
         parser = super().get_parser(prog_name)
         parser.add_argument("group", metavar="<group>",
                             help="group, by name or id")
         parser.add_argument("run", metavar="<run>", help="run id")
-        parser.add_argument("--actions", action="store_true",
-                            help="include the run's journal of steps")
-        parser.add_argument("--resources", action="store_true",
-                            help="include the run's ledger of what it created")
+        parser.add_argument("--long", action="store_true",
+                            help="include the run's journal and its resources")
         return parser
 
     def take_action(self, parsed_args):
-        include = [name for name, wanted in (("actions", parsed_args.actions),
-                                             ("resources", parsed_args.resources))
-                   if wanted]
+        include = ["actions", "resources"] if parsed_args.long else None
         return base.show(_run_show_view(
             self.app_client.group_run(parsed_args.group, parsed_args.run,
-                                      include=include or None),
+                                      include=include),
             parsed_args), parsed_args)
 
 
 class CancelGroupRun(base.FerryShowOne):
-    """Cancel a run before its point of no return; what it built is torn down."""
+    """Cancel a run before its point of no return and tear down what it built."""
 
     def get_parser(self, prog_name):
         parser = super().get_parser(prog_name)

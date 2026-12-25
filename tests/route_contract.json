@@ -27,7 +27,7 @@
   },
   {
    "method": "GET",
-   "path": "/v1/plans/{id}/refusals",
+   "path": "/v1/plans/{id}/exceptions",
    "surface": "manager"
   },
   {
@@ -42,37 +42,42 @@
   },
   {
    "method": "GET",
-   "path": "/v1/points",
+   "path": "/v1/backups",
    "surface": "manager"
   },
   {
    "method": "POST",
-   "path": "/v1/points",
+   "path": "/v1/backups",
    "surface": "manager"
   },
   {
    "method": "GET",
-   "path": "/v1/points/{id}",
+   "path": "/v1/backups/{id}",
    "surface": "manager"
   },
   {
    "method": "GET",
-   "path": "/v1/points/{id}/metrics",
+   "path": "/v1/backups/{id}/metrics",
    "surface": "manager"
   },
   {
    "method": "GET",
-   "path": "/v1/points/{id}/document",
+   "path": "/v1/backups/{id}/record",
    "surface": "manager"
   },
   {
    "method": "DELETE",
-   "path": "/v1/points/{id}",
+   "path": "/v1/backups/{id}",
    "surface": "manager"
   },
   {
    "method": "POST",
-   "path": "/v1/points/{id}/verify",
+   "path": "/v1/backups/{id}/undelete",
+   "surface": "manager"
+  },
+  {
+   "method": "POST",
+   "path": "/v1/backups/{id}/verify",
    "surface": "manager"
   },
   {
@@ -146,6 +151,11 @@
    "surface": "manager"
   },
   {
+   "method": "PATCH",
+   "path": "/v1/protection-groups/{id}",
+   "surface": "manager"
+  },
+  {
    "method": "DELETE",
    "path": "/v1/protection-groups/{id}",
    "surface": "manager"
@@ -182,7 +192,7 @@
   },
   {
    "method": "POST",
-   "path": "/v1/protection-groups/{id}/retire",
+   "path": "/v1/protection-groups/{id}/cleanup",
    "surface": "manager"
   },
   {
@@ -237,12 +247,12 @@
   },
   {
    "method": "POST",
-   "path": "/v1/protection-groups/{id}/arm",
+   "path": "/v1/protection-groups/{id}/delegation",
    "surface": "manager"
   },
   {
    "method": "DELETE",
-   "path": "/v1/protection-groups/{id}/arm",
+   "path": "/v1/protection-groups/{id}/delegation",
    "surface": "manager"
   },
   {
@@ -257,22 +267,22 @@
   },
   {
    "method": "GET",
-   "path": "/v1/bubble-policies",
+   "path": "/v1/test-profiles",
    "surface": "manager"
   },
   {
    "method": "POST",
-   "path": "/v1/bubble-policies",
+   "path": "/v1/test-profiles",
    "surface": "manager"
   },
   {
    "method": "PATCH",
-   "path": "/v1/bubble-policies/{id}",
+   "path": "/v1/test-profiles/{id}",
    "surface": "manager"
   },
   {
    "method": "DELETE",
-   "path": "/v1/bubble-policies/{id}",
+   "path": "/v1/test-profiles/{id}",
    "surface": "manager"
   },
   {
@@ -347,22 +357,22 @@
   },
   {
    "method": "POST",
-   "path": "/v1/recovery-bindings/{id}/dry-run",
+   "path": "/v1/recovery-bindings",
    "surface": "manager"
   },
   {
    "method": "GET",
-   "path": "/v1/recovery-profiles",
+   "path": "/v1/mapping-profiles",
    "surface": "manager"
   },
   {
    "method": "POST",
-   "path": "/v1/recovery-profiles",
+   "path": "/v1/mapping-profiles",
    "surface": "manager"
   },
   {
    "method": "DELETE",
-   "path": "/v1/recovery-profiles/{id}",
+   "path": "/v1/mapping-profiles/{id}",
    "surface": "manager"
   },
   {
@@ -397,7 +407,7 @@
   },
   {
    "method": "GET",
-   "path": "/v1/repositories/health",
+   "path": "/v1/repository-health",
    "surface": "manager"
   },
   {
@@ -433,6 +443,11 @@
   {
    "method": "POST",
    "path": "/v1/policies/{id}/assign",
+   "surface": "manager"
+  },
+  {
+   "method": "POST",
+   "path": "/v1/policies/{id}/unassign",
    "surface": "manager"
   },
   {
@@ -497,7 +512,12 @@
   },
   {
    "method": "GET",
-   "path": "/v1/plans/{id}/missed-ticks",
+   "path": "/v1/plans/{id}/missed-backups",
+   "surface": "manager"
+  },
+  {
+   "method": "POST",
+   "path": "/v1/projects/{id}/purge",
    "surface": "manager"
   },
   {
@@ -536,6 +556,11 @@
    "surface": "manager"
   },
   {
+   "method": "GET",
+   "path": "/v1/quotas/projects/{id}",
+   "surface": "manager"
+  },
+  {
    "method": "PUT",
    "path": "/v1/quotas/projects/{id}",
    "surface": "manager"
@@ -543,6 +568,21 @@
   {
    "method": "DELETE",
    "path": "/v1/quotas/projects/{id}",
+   "surface": "manager"
+  },
+  {
+   "method": "POST",
+   "path": "/v1/support-bundles",
+   "surface": "manager"
+  },
+  {
+   "method": "GET",
+   "path": "/v1/support-bundles/{id}",
+   "surface": "manager"
+  },
+  {
+   "method": "GET",
+   "path": "/v1/support-bundles/{id}/archive",
    "surface": "manager"
   }
  ]

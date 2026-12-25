@@ -86,7 +86,7 @@ def build_option_parser(parser):
         "--os-backup-endpoint",
         metavar="<backup-endpoint>",
         default=utils.env("OS_BACKUP_ENDPOINT"),
-        help="Backup API base URL, bypassing the service catalog "
+        help="Backup API base URL instead of the catalog "
              "(Env: OS_BACKUP_ENDPOINT)",
     )
     return parser

@@ -10,42 +10,25 @@
 from ferryclient.osc.v1 import base
 
 COLUMNS = ("id", "name", "enabled", "resource_kind", "policy",
-           "next_run_at", "unsatisfied")
+           "next_run_at", "blockers")
 
-MISSED_TICK_COLUMNS = ("scheduled_for", "deadline", "reason", "recorded_at")
+MISSED_BACKUP_COLUMNS = ("scheduled_for", "deadline", "reason", "recorded_at")
 
-# argparse cannot tell "--exclude-disk ''" from "--exclude-disk was not given",
-# and the two mean opposite things on an update: the first protects every disk
-# again, the second leaves the selection alone. A sentinel default separates
-# them.
-UNSET_DISKS = object()
+EXCEPTION_COLUMNS = ("resource_id", "resource_kind", "disposition", "reason",
+                     "detail")
 
-EXCLUDE_DISK_HELP = (
-    "disks NOT to protect, comma-separated, as resource-id[:locator]. An "
-    "instance covers its root disk and every attached volume; naming one here "
-    "leaves it out of every backup, so restoring the instance will not bring "
-    "it back and every point of this plan is partial"
-)
+EXCLUDE_DISK_HELP = "disk to leave out, as resource-id[:locator] (repeatable)"
 
-POLICY_HELP = (
-    "protection policy this plan runs under, by name or id. The policy carries "
-    "the schedule, the retention ladder and the recovery objectives: they are "
-    "the operator's to state and a plan names one"
-)
+POLICY_HELP = "protection policy this plan runs under, by name or id"
 
-CONSISTENCY_HELP = (
-    "filesystem: freeze the guest before each backup. crash: do not. Omit to "
-    "take this cloud's default. Not for buckets"
-)
+CONSISTENCY_HELP = "filesystem (freeze the guest) or crash, not for buckets"
 
 
-def _disk_selectors(value):
-    """Parse ``id[:locator],id[:locator]`` into the wire form."""
+def _disk_selectors(values):
+    """Parse repeated ``id[:locator]`` values into the wire form."""
     out = []
-    for item in (value or "").split(","):
+    for item in values or []:
         item = item.strip()
-        if not item:
-            continue
         resource_id, _, locator = item.partition(":")
         resource_id = resource_id.strip()
         if not resource_id:
@@ -80,8 +63,7 @@ class ListPlan(base.FerryLister):
         parser.add_argument("--limit", type=int, help="maximum plans returned")
         parser.add_argument("--project", metavar="<project>",
                             dest="project_id",
-                            help="another project's plans (operator; needs a "
-                                 "system-scoped token)")
+                            help="filter by project (operator)")
         return parser
 
     def take_action(self, parsed_args):
@@ -91,11 +73,11 @@ class ListPlan(base.FerryLister):
             limit=parsed_args.limit,
             project_id=parsed_args.project_id,
         )
-        return COLUMNS, base.rows(_named_policy(plans), COLUMNS, parsed_args)
+        return base.listing(_named_policy(plans), COLUMNS, parsed_args)
 
 
 class ShowPlan(base.FerryShowOne):
-    """Show a protection plan, its policy, and any refusals it carries."""
+    """Show a protection plan, its policy, and any exceptions it carries."""
 
     def get_parser(self, prog_name):
         parser = super().get_parser(prog_name)
@@ -110,9 +92,10 @@ class ShowPlan(base.FerryShowOne):
 class CreatePlan(base.FerryShowOne):
     """Create a protection plan.
 
-    A plan says what to protect, under which policy, with which key. It states
-    no schedule and no retention: ``openstack backup policy list`` is the
-    catalogue of what the operator offers, and the plan names one of them.
+    The schedule and retention come from the policy the plan names (see
+    ``openstack backup policy list``). A disk left out with --exclude-disk
+    makes every backup of the plan partial. A workload the service can protect
+    only in part is refused unless --accept-partial-coverage names its digest.
     """
 
     def get_parser(self, prog_name):
@@ -131,28 +114,21 @@ class CreatePlan(base.FerryShowOne):
         # encryption choice is the whole of what a tenant decides.
         parser.add_argument("--encryption", metavar="<mode>",
                             choices=["barbican", "none"],
-                            help="barbican: this workload gets a key of its "
-                                 "own and its storage is kept apart from every "
-                                 "other workload's. none: stored unencrypted, "
-                                 "sharing storage with other unencrypted "
-                                 "workloads. Omit to keep the existing "
-                                 "behaviour")
+                            help="barbican (own key and isolated storage) or "
+                                 "none (unencrypted)")
         parser.add_argument("--consistency", metavar="<level>",
                             choices=["crash", "filesystem"],
                             help=CONSISTENCY_HELP)
         parser.add_argument("--exclude-disk", metavar="<id[:locator]>",
-                            dest="exclude_disks", help=EXCLUDE_DISK_HELP)
-        parser.add_argument("--label", metavar="<key=value>", action="append",
-                            dest="labels",
-                            help="advisory label, repeatable. Copied onto every "
-                                 "point this plan writes and frozen there, so "
-                                 "an operator deciding what to recover can see "
-                                 "what it was for")
+                            action="append", dest="exclude_disks",
+                            help=EXCLUDE_DISK_HELP)
+        parser.add_argument("--property", metavar="<key=value>",
+                            action="append", dest="properties",
+                            help="label copied onto every backup this plan "
+                                 "writes (repeatable)")
         parser.add_argument("--accept-partial-coverage", metavar="<digest>",
-                            help="accept an account of a workload the "
-                                 "service can protect only in part, by the "
-                                 "digest the 409 or 'resource list' reported. "
-                                 "Without it a partial workload is refused")
+                            help="accept partial coverage by the digest from "
+                                 "the 409 or resource list")
         return parser
 
     def take_action(self, parsed_args):
@@ -168,7 +144,7 @@ class CreatePlan(base.FerryShowOne):
             body["consistency"] = parsed_args.consistency
         if parsed_args.exclude_disks:
             body["excluded_disks"] = _disk_selectors(parsed_args.exclude_disks)
-        labels = base.parse_properties(parsed_args.labels, "--label")
+        labels = base.parse_properties(parsed_args.properties)
         if labels:
             body["labels"] = labels
         if parsed_args.accept_partial_coverage:
@@ -182,24 +158,23 @@ class CreatePlan(base.FerryShowOne):
 class SetPlan(base.FerryCommand):
     """Update a protection plan.
 
-    What a tenant may change is what only a tenant knows: the name, the
-    resources, the disks to leave out, whether it is running, and which of the
-    policies their project may name it runs under. A move to a weaker policy,
-    and any move at all off a mandatory one, is an operator's call.
+    A tenant may change the name, the resources, the disks left out, whether
+    the plan runs, and the policy among those offered to the project. A move
+    to a weaker policy, or off a mandatory one, needs an operator.
     """
 
     def get_parser(self, prog_name):
         parser = super().get_parser(prog_name)
         parser.add_argument("plan", metavar="<plan>",
                             help="plan, by name or id")
-        parser.add_argument("--name", metavar="<name>")
+        parser.add_argument("--name", metavar="<name>", help="new plan name")
         enabled = parser.add_mutually_exclusive_group()
         enabled.add_argument("--enable", dest="enabled", action="store_true",
-                             default=None)
+                             default=None, help="resume taking backups")
         enabled.add_argument("--disable", dest="enabled", action="store_false",
                              default=None,
-                             help="stop taking backups. Refused for a tenant "
-                                  "when the policy is mandatory")
+                             help="stop taking backups, refused for a tenant "
+                                  "under a mandatory policy")
         parser.add_argument("--policy", metavar="<policy>", help=POLICY_HELP)
         parser.add_argument("--consistency", metavar="<level>",
                             choices=["crash", "filesystem"],
@@ -209,15 +184,16 @@ class SetPlan(base.FerryCommand):
                             help="replace the protected resource list "
                                  "(repeatable)")
         parser.add_argument("--exclude-disk", metavar="<id[:locator]>",
-                            dest="exclude_disks", default=UNSET_DISKS,
-                            help="replace the excluded-disk list. " +
-                                 EXCLUDE_DISK_HELP +
-                                 ". Pass an empty value to protect every disk "
-                                 "again")
+                            action="append", dest="exclude_disks",
+                            help="disk to leave out, replacing the selection "
+                                 "(repeatable)")
+        parser.add_argument("--property", metavar="<key=value>",
+                            action="append", dest="properties",
+                            help="set a label on the backups the plan writes "
+                                 "next (repeatable)")
         parser.add_argument("--accept-partial-coverage", metavar="<digest>",
-                            help="accept the partial-coverage account of the "
-                                 "new resource set; meaningless without "
-                                 "--resource")
+                            help="accept partial coverage of the new "
+                                 "--resource set, by digest")
         return parser
 
     def take_action(self, parsed_args):
@@ -232,25 +208,72 @@ class SetPlan(base.FerryCommand):
                 body[key] = value
         if parsed_args.policy:
             body["policy_id"] = self.app_client.policy_find(parsed_args.policy)
-        # An empty string means protect every disk again, so it is sent; the sentinel keeps the current selection.
-        if parsed_args.exclude_disks is not UNSET_DISKS:
+        if parsed_args.exclude_disks:
             body["excluded_disks"] = _disk_selectors(parsed_args.exclude_disks)
+        if parsed_args.properties:
+            labels = _current_labels(self.app_client, parsed_args.plan)
+            labels.update(base.parse_properties(parsed_args.properties))
+            body["labels"] = labels
         if parsed_args.accept_partial_coverage:
             body["partial_coverage"] = {
                 "accept": True,
                 "digest": parsed_args.accept_partial_coverage,
             }
         if not body:
-            raise SystemExit("nothing to change: pass at least one option")
+            raise SystemExit("no change requested")
+        self.app_client.plan_update(parsed_args.plan, body)
+
+
+def _current_labels(client, plan):
+    return dict(client.plan_show(plan).get("labels") or {})
+
+
+class UnsetPlan(base.FerryCommand):
+    """Clear fields of a protection plan."""
+
+    def get_parser(self, prog_name):
+        parser = super().get_parser(prog_name)
+        parser.add_argument("plan", metavar="<plan>",
+                            help="plan, by name or id")
+        parser.add_argument("--resource", action="store_true",
+                            dest="resource_ids",
+                            help="retire every resource and disable the plan "
+                                 "until it is given one")
+        parser.add_argument("--exclude-disk", action="store_true",
+                            dest="exclude_disks",
+                            help="protect every disk again")
+        parser.add_argument("--consistency", action="store_true",
+                            help="use this cloud's default consistency")
+        parser.add_argument("--property", metavar="<key>", action="append",
+                            dest="properties",
+                            help="drop a label from the backups the plan "
+                                 "writes next (repeatable)")
+        return parser
+
+    def take_action(self, parsed_args):
+        body = {}
+        if parsed_args.resource_ids:
+            body["resource_ids"] = []
+        if parsed_args.exclude_disks:
+            body["excluded_disks"] = []
+        if parsed_args.consistency:
+            body["consistency"] = ""
+        if parsed_args.properties:
+            labels = _current_labels(self.app_client, parsed_args.plan)
+            for key in parsed_args.properties:
+                labels.pop(key, None)
+            body["labels"] = labels
+        if not body:
+            raise SystemExit("no change requested")
         self.app_client.plan_update(parsed_args.plan, body)
 
 
 class DeletePlan(base.FerryCommand):
     """Delete one or more protection plans.
 
-    The plan lands in the repository's soft-delete grace rather than going
-    away: hidden from the listing, restorable by an operator until the grace
-    elapses. A plan under a mandatory policy is refused.
+    The plan enters the repository's soft-delete grace. It is hidden from
+    listings and an operator can undelete it until the grace elapses. A plan
+    under a mandatory policy is refused.
     """
 
     def get_parser(self, prog_name):
@@ -264,12 +287,11 @@ class DeletePlan(base.FerryCommand):
             self.app_client.plan_delete(plan)
 
 
-class RestorePlan(base.FerryShowOne):
+class UndeletePlan(base.FerryShowOne):
     """Lift a plan's soft delete (operator).
 
-    What it recovers is the plan and everything still inside its grace. A plan
-    whose grace has elapsed is gone, and this reports that rather than
-    pretending otherwise.
+    Brings back the plan and everything still inside its grace. A plan whose
+    grace has elapsed is reported as gone.
     """
 
     def get_parser(self, prog_name):
@@ -280,18 +302,16 @@ class RestorePlan(base.FerryShowOne):
 
     def take_action(self, parsed_args):
         return base.show(
-            self.app_client.plan_restore(parsed_args.plan), parsed_args)
+            self.app_client.plan_undelete(parsed_args.plan), parsed_args)
 
 
-class ListPlanRefusal(base.FerryLister):
-    """List what a plan will not protect, and why.
+class ListPlanException(base.FerryLister):
+    """List a plan's exceptions: what it does not fully protect, and why.
 
-    Reported on the plan itself rather than only at creation, because a
-    degradation such as fast-diff becoming unavailable is worth seeing every
-    time the plan is read.
+    Each exception's disposition is refused, at_cost or degraded. Exceptions
+    stay on the plan, including degradations found after creation such as
+    fast-diff becoming unavailable.
     """
-
-    columns = ("resource_id", "resource_kind", "reason", "detail")
 
     def get_parser(self, prog_name):
         parser = super().get_parser(prog_name)
@@ -300,18 +320,16 @@ class ListPlanRefusal(base.FerryLister):
         return parser
 
     def take_action(self, parsed_args):
-        refusals = self.app_client.plan_refusals(parsed_args.plan)
-        return self.columns, base.rows(refusals, self.columns, parsed_args)
+        items = self.app_client.plan_exceptions(parsed_args.plan)
+        return base.listing(items, EXCEPTION_COLUMNS, parsed_args)
 
 
-class ListPlanMissedTick(base.FerryLister):
-    """List the scheduled instants of a plan that produced no backup.
+class ListPlanMissedBackup(base.FerryLister):
+    """List a plan's missed backups: scheduled times that produced none.
 
-    A tick that cannot start inside the policy's ``start_within`` is missed,
-    not queued: a plan six hours behind must not run two backups back to back
-    into a production cluster. The reason says whether that was the window, a
-    policy that no longer exists, one that is retired, or one naming storage it
-    cannot use.
+    A backup that cannot start inside the policy's ``start_within`` is
+    recorded as missed, not queued. The reason names the cause: the window, a
+    deleted or retired policy, or a policy naming storage it cannot use.
     """
 
     def get_parser(self, prog_name):
@@ -319,14 +337,13 @@ class ListPlanMissedTick(base.FerryLister):
         parser.add_argument("plan", metavar="<plan>",
                             help="plan, by name or id")
         parser.add_argument("--limit", type=int,
-                            help="maximum missed ticks returned")
+                            help="maximum missed backups returned")
         return parser
 
     def take_action(self, parsed_args):
-        ticks = self.app_client.plan_missed_ticks(parsed_args.plan,
-                                                  limit=parsed_args.limit)
-        return MISSED_TICK_COLUMNS, base.rows(ticks, MISSED_TICK_COLUMNS,
-                                              parsed_args)
+        missed = self.app_client.plan_missed_backups(parsed_args.plan,
+                                                     limit=parsed_args.limit)
+        return base.listing(missed, MISSED_BACKUP_COLUMNS, parsed_args)
 
 
 class ShowPlanSLA(base.FerryShowOne):

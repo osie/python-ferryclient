@@ -5,75 +5,72 @@
 # the License at
 #
 #     http://www.apache.org/licenses/LICENSE-2.0
-"""``openstack backup point ...``: the backups themselves."""
+"""``openstack backup ...``: the backups themselves."""
 
 from ferryclient.osc.v1 import base
 
 COLUMNS = ("id", "plan_id", "resource_kind", "resource_id", "state",
-           "tier_state", "roles", "created_at")
+           "copies", "roles", "created_at")
 
 
-class ListPoint(base.FerryLister):
-    """List backup points."""
+class ListBackup(base.FerryLister):
+    """List backups."""
 
     def get_parser(self, prog_name):
         parser = super().get_parser(prog_name)
         parser.add_argument("--plan", metavar="<plan>", dest="plan_id",
-                            help="only points from this plan")
+                            help="only backups from this plan")
         parser.add_argument("--resource", metavar="<id>", dest="resource_id",
-                            help="only points for this resource")
-        parser.add_argument("--state", metavar="<state>",
-                            help="only points in this state")
+                            help="only backups for this resource")
+        parser.add_argument("--status", metavar="<status>",
+                            help="only backups in this status")
         parser.add_argument("--limit", type=int,
-                            help="maximum points returned")
+                            help="maximum backups returned")
         parser.add_argument("--project", metavar="<project>",
                             dest="project_id",
-                            help="another project's points (operator; needs a "
-                                 "system-scoped token)")
-        base.add_scope_argument(parser)
+                            help="filter by project (operator)")
+        base.add_view_argument(parser)
         return parser
 
     def take_action(self, parsed_args):
         plan_id = parsed_args.plan_id
         if plan_id:
             plan_id = self.app_client.plan_find(plan_id)
-        points = self.app_client.point_list(
+        backups = self.app_client.backup_list(
             plan_id=plan_id,
             resource_id=parsed_args.resource_id,
-            state=parsed_args.state,
+            state=parsed_args.status,
             limit=parsed_args.limit,
             project_id=parsed_args.project_id,
-            scope=parsed_args.scope,
+            view=parsed_args.view,
         )
-        return COLUMNS, base.rows(points, COLUMNS, parsed_args)
+        return base.listing(backups, COLUMNS, parsed_args)
 
 
-class ShowPoint(base.FerryShowOne):
-    """Show a backup point."""
+class ShowBackup(base.FerryShowOne):
+    """Show a backup."""
 
     def get_parser(self, prog_name):
         parser = super().get_parser(prog_name)
-        parser.add_argument("point", metavar="<point>", help="point id")
-        base.add_scope_argument(parser)
+        parser.add_argument("backup", metavar="<backup>", help="backup id")
+        base.add_view_argument(parser)
         return parser
 
     def take_action(self, parsed_args):
-        return base.show(self.app_client.point_show(
-            parsed_args.point, scope=parsed_args.scope), parsed_args)
+        return base.show(self.app_client.backup_show(
+            parsed_args.backup, view=parsed_args.view), parsed_args)
 
 
-class CreatePoint(base.FerryShowOne):
+class CreateBackup(base.FerryShowOne):
     """Take a manual backup now, of a plan or of one resource into a vault.
 
-    Returns as soon as the job is queued rather than when the backup finishes;
-    the returned job id is what to watch with ``openstack backup job show``.
-
-    With --plan it runs under the plan's policy, into the plan's vault. Without,
-    --resource names one server or volume, --resource-kind says which, and
-    --vault names where it is kept; a resource in a plan whose vault is that
-    one is backed up in the plan. --keep-until is within the vault's terms and
-    is required into a vault, or --until-deleted where the vault offers it; on
-    a locked repository nobody can erase the backup before its date.
+    Returns once the job is queued, and ``openstack backup job show`` or
+    --wait follows it. With --plan it runs under the plan's policy into the
+    plan's vault, and without it one --resource of --resource-kind goes into
+    --vault, or into its plan when that plan uses the same vault. A backup into
+    a vault needs --keep-until within the vault's terms, or --until-deleted
+    where the vault offers it, and a locked repository erases nothing before
+    that date.
     """
 
     def get_parser(self, prog_name):
@@ -82,9 +79,8 @@ class CreatePoint(base.FerryShowOne):
                             help="plan to run")
         parser.add_argument("--resource", metavar="<id>", action="append",
                             dest="resource_ids",
-                            help="with --plan, limit the run to these "
-                                 "resources (repeatable); without, the one "
-                                 "resource to back up")
+                            help="the resource to back up, or with --plan a "
+                                 "subset (repeatable)")
         parser.add_argument("--resource-kind", metavar="<kind>",
                             choices=["instance", "volume"],
                             help="without --plan: instance or volume")
@@ -92,12 +88,12 @@ class CreatePoint(base.FerryShowOne):
         target.add_argument("--vault", metavar="<vault>",
                             help="without --plan: the vault to keep it in")
         target.add_argument("--policy", metavar="<policy>",
-                            help="without --plan, instead of --vault: the "
-                                 "protection policy whose vault keeps it")
+                            help="policy whose vault keeps it, instead of "
+                                 "--vault (without --plan)")
         parser.add_argument("--consistency", metavar="<level>",
                             choices=["filesystem", "crash"],
-                            help="without --plan: freeze the guest or not; "
-                                 "default this cloud's")
+                            help="without --plan: filesystem (freeze the "
+                                 "guest) or crash")
         until = parser.add_mutually_exclusive_group()
         until.add_argument("--keep-until", metavar="<timestamp>",
                            help="keep until this RFC 3339 timestamp, e.g. "
@@ -142,7 +138,7 @@ class CreatePoint(base.FerryShowOne):
             body["until_deleted"] = True
         if parsed_args.force_full:
             body["force_full"] = True
-        result = self.app_client.point_create(body)
+        result = self.app_client.backup_create(body)
         if parsed_args.wait:
             runs = result.get("runs") or []
             job_ids = [r.get("job_id") for r in runs if r.get("job_id")]
@@ -153,92 +149,96 @@ class CreatePoint(base.FerryShowOne):
         return base.show(result, parsed_args)
 
 
-class VerifyPoint(base.FerryShowOne):
+class VerifyBackup(base.FerryShowOne):
     """Re-read a backup now and record what was found.
 
-    Every chunk the backup references is fetched again and re-hashed.
-    Verification otherwise runs as a rolling background pass, and that pass
-    never returns to a point already marked broken: this is how a point marked
-    by a mover too old to read it gets its state back once the movers are
-    upgraded. Nothing changes until the job has read the data. Returns as soon
-    as the job is queued; the job id is what to watch with
-    ``openstack backup job show``.
+    Every chunk the backup references is fetched again and re-hashed, which
+    also clears a broken mark the background pass does not revisit. Nothing
+    changes until the job has read the data. Returns once the job is queued,
+    and ``openstack backup job show`` follows it.
     """
 
     def get_parser(self, prog_name):
         parser = super().get_parser(prog_name)
-        parser.add_argument("point", metavar="<point>", help="point id")
+        parser.add_argument("backup", metavar="<backup>", help="backup id")
         return parser
 
     def take_action(self, parsed_args):
         return base.show(
-            self.app_client.point_verify(parsed_args.point), parsed_args)
+            self.app_client.backup_verify(parsed_args.backup), parsed_args)
 
 
-class DeletePoint(base.FerryCommand):
-    """Delete one or more backup points.
+class DeleteBackup(base.FerryCommand):
+    """Delete one or more backups.
 
-    The point lands in the repository's soft-delete grace rather than going
-    away, and an operator can reach into it until the grace elapses. A lock
-    never refuses this: the point leaves your backups and your usage at once,
-    and the storage still erases it no earlier than its lock date, never
-    sooner. A point a legal hold still holds is refused, as is one whose
-    policy is mandatory when the caller is a tenant.
+    The backup enters the repository's soft-delete grace, where an operator
+    can still undelete it. A locked backup leaves the project's backups and
+    usage at once, and the storage erases it no earlier than its lock date. A
+    backup under a legal hold is refused, as is one under a mandatory policy
+    when the caller is a tenant.
     """
 
     def get_parser(self, prog_name):
         parser = super().get_parser(prog_name)
-        parser.add_argument("point", metavar="<point>", nargs="+",
-                            help="point id")
+        parser.add_argument("backup", metavar="<backup>", nargs="+",
+                            help="backup id")
         return parser
 
     def take_action(self, parsed_args):
-        for point in parsed_args.point:
-            self.app_client.point_delete(point)
+        for backup in parsed_args.backup:
+            self.app_client.backup_delete(backup)
 
 
-class ShowPointMetrics(base.FerryShowOne):
-    """Show what a backup cost: bytes read, bytes stored, and where the
-    time went.
-
-    An operator token additionally gets the repository-wide figures, each
-    labelled with the scope it was computed in. A project token does not:
-    those numbers move with what other projects have stored, so there is no
-    per-project equivalent to report.
-    """
+class UndeleteBackup(base.FerryShowOne):
+    """Lift a backup's soft delete inside its grace (operator)."""
 
     def get_parser(self, prog_name):
         parser = super().get_parser(prog_name)
-        parser.add_argument("point", metavar="<point>", help="point id")
-        base.add_scope_argument(parser)
+        parser.add_argument("backup", metavar="<backup>", help="backup id")
         return parser
 
     def take_action(self, parsed_args):
-        return base.show(self.app_client.point_metrics(
-            parsed_args.point, scope=parsed_args.scope), parsed_args)
+        return base.show(
+            self.app_client.backup_undelete(parsed_args.backup), parsed_args)
 
 
-class ShowPointDocument(base.FerryShowOne):
-    """Show a point's recorded resource metadata.
+class ShowBackupMetrics(base.FerryShowOne):
+    """Show what a backup cost: bytes read, bytes stored and time spent.
 
-    This is what a restore rebuilds from (flavor, networks, volume layout), so
-    it is also the answer to "what exactly would come back".
-
-    The document is read out of the repository rather than the database, which
-    is why ``--repository`` is required: it is also what lets a cloud read the
-    document of a point it has never seen.
+    An operator token also gets the repository-wide figures, each labelled
+    with the scope it was computed in. A project token gets the project's
+    figures only.
     """
 
     def get_parser(self, prog_name):
         parser = super().get_parser(prog_name)
-        parser.add_argument("point", metavar="<point>", help="point id")
+        parser.add_argument("backup", metavar="<backup>", help="backup id")
+        base.add_view_argument(parser)
+        return parser
+
+    def take_action(self, parsed_args):
+        return base.show(self.app_client.backup_metrics(
+            parsed_args.backup, view=parsed_args.view), parsed_args)
+
+
+class ShowBackupRecord(base.FerryShowOne):
+    """Show a backup's recorded resource metadata.
+
+    A restore rebuilds from this record: flavor, networks and volume
+    layout. It is read from the repository named by ``--repository``, which
+    works for a backup unknown to this cloud.
+    """
+
+    def get_parser(self, prog_name):
+        parser = super().get_parser(prog_name)
+        parser.add_argument("backup", metavar="<backup>", help="backup id")
         parser.add_argument("--repository", metavar="<repository>",
                             required=True,
-                            help="repository holding the point, by name or id")
+                            help="repository holding the backup, by name or id")
         parser.add_argument("--domain", metavar="<domain>",
                             help="dedup domain, when it is not the default")
         return parser
 
     def take_action(self, parsed_args):
-        return base.show(self.app_client.point_document(
-            parsed_args.point, parsed_args.repository, parsed_args.domain), parsed_args)
+        return base.show(self.app_client.backup_record(
+            parsed_args.backup, parsed_args.repository, parsed_args.domain), parsed_args)

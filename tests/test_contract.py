@@ -52,9 +52,13 @@ def _client_calls():
 
     # self.get("/v1/plans"), self.post(f"/v1/plans/{plan_id}", body), ...
     verb = re.compile(
-        r"self\.(get|post|patch|delete)\(\s*f?\"(/v1/[^\"]*)\"")
+        r"self\.(get|post|put|patch|delete)\(\s*f?\"(/v1/[^\"]*)\"")
     for method, path in verb.findall(source):
         calls.add((method.upper(), _PLACEHOLDER.sub("{id}", path)))
+
+    download = re.compile(r"self\.download\(\s*f?\"(/v1/[^\"]*)\"")
+    for path in download.findall(source):
+        calls.add(("GET", _PLACEHOLDER.sub("{id}", path)))
 
     # self.request("GET", "/v1/...")
     explicit = re.compile(

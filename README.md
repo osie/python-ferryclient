@@ -23,10 +23,10 @@ openstack backup policy list
 openstack backup plan create web --resource-kind instance \
   --resource <server-id> --policy <policy>
 
-openstack backup point create --plan web --wait
-openstack backup point list --plan web
+openstack backup create --plan web --wait
+openstack backup list --plan web
 
-openstack backup restore create --point <point-id> --mode instance \
+openstack backup restore create --backup <backup-id> --mode instance \
   --name web-restored --wait
 ```
 
@@ -39,10 +39,10 @@ and retention. `policy list` shows the ones your project can choose.
 |---|---|
 | Protect a server or a volume | `openstack backup plan create` |
 | Freeze the guest's filesystems before each backup | `plan create --consistency filesystem` |
-| Take a backup now | `openstack backup point create --plan <plan>` |
-| Restore as a new server or volume | `openstack backup restore create --point <point-id> --mode instance` (or `volume`) |
-| Recover files from a backup | `openstack backup attachment create --point <point-id> --instance <server-id>` |
-| See why a resource is not protected | `openstack backup plan refusal list <plan>` |
+| Take a backup now | `openstack backup create --plan <plan>` |
+| Restore as a new server or volume | `openstack backup restore create --backup <backup-id> --mode instance` (or `volume`) |
+| Recover files from a backup | `openstack backup attachment create --backup <backup-id> --instance <server-id>` |
+| See why a resource is not protected | `openstack backup plan exception list <plan>` |
 | Follow the work behind a backup or a restore | `openstack backup job list` |
 
 ## For operators
@@ -50,7 +50,7 @@ and retention. `policy list` shows the ones your project can choose.
 | Task | Command |
 |---|---|
 | Offer a service level | `openstack backup policy create`, then `policy assign` |
-| Register backup storage | `openstack backup repository create` |
+| Add backup storage | `openstack backup repository create` |
 | Keep a second copy of every backup | `openstack backup policy set <policy> --copy-repository <repository>` |
 | Find what is not protected | `openstack backup coverage show` |
 | Fail a group of servers over to another region | `openstack backup group create`, then `group release` and `group recover` |
