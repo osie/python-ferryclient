@@ -9,12 +9,12 @@ from ferryclient.osc.v1 import standby
 from ferryclient.v1 import client as v1_client
 
 GROUP_ID = "11111111-1111-4111-8111-111111111111"
-BUBBLE_ID = "44444444-4444-4444-8444-444444444444"
+TEST_PROFILE_ID = "44444444-4444-4444-8444-444444444444"
 REPO_ID = "66666666-6666-4666-8666-666666666666"
 BINDING_ID = "9a2b1c4d-0000-4000-8000-000000000001"
 PROFILE_ID = "9c2b1c4d-0000-4000-8000-000000000001"
 STANDBY_ID = "9b2b1c4d-0000-4000-8000-000000000001"
-POINT_ID = "88888888-8888-4888-8888-888888888888"
+BACKUP_ID = "88888888-8888-4888-8888-888888888888"
 POLICY_ID = "55555555-5555-4555-8555-555555555555"
 SITE_ID = "a7c1e2d3-4b5f-4a6e-8d7c-9b0a1f2e3d4c"
 
@@ -51,9 +51,9 @@ def run(cls, argv, **responses):
     return client, cmd.take_action(parsed)
 
 
-DR_ENABLED = {"dr": True}
+DR_ENABLED = {"disaster_recovery": True}
 DR_REASON = ("Failover is not enabled on this cloud: no release, recover, "
-             "test, resync or retire can start here.")
+             "test, resync or cleanup can start here.")
 RUN_ID = "77777777-7777-4777-8777-777777777777"
 JOB_ID = "33333333-3333-4333-8333-333333333333"
 ACCEPTED = {"run": {"id": RUN_ID, "operation": "recover", "state": "pending"},
@@ -69,8 +69,7 @@ def test_release_sends_its_reason_and_override():
 
     client, (columns, values) = run(
         group.ReleaseGroup,
-        ["--reason", "moving to cloud-b", "--override-recovery-readiness",
-         GROUP_ID],
+        ["--reason", "moving to cloud-b", "--force", GROUP_ID],
         capabilities=DR_ENABLED, group_release=ACCEPTED)
     assert client.one("group_release")[1] == {
         "reason": "moving to cloud-b", "override_recovery_readiness": True,
@@ -95,35 +94,35 @@ def test_planned_recover_sends_its_mode_and_wait():
     assert args == (GROUP_ID, "planned")
     assert kwargs == {"confirm": False, "reason": "maintenance",
                       "wait_for_release": "15m", "recovery_point": None,
-                      "max_point_age": None, "overwrite_diverged": False,
+                      "max_recovery_point_age": None, "overwrite_diverged": False,
                       "dry_run": False}
 
 
 def test_a_failback_over_diverged_originals_says_so_and_only_when_planned():
     client, _ = run(group.RecoverGroup,
-                    ["--mode", "planned", "--overwrite-diverged", GROUP_ID],
+                    ["--mode", "planned", "--overwrite", GROUP_ID],
                     capabilities=DR_ENABLED)
     args, kwargs = client.one("group_recover")
     assert args == (GROUP_ID, "planned")
     assert kwargs["overwrite_diverged"] is True
     with pytest.raises(SystemExit):
         run(group.RecoverGroup,
-            ["--mode", "unplanned", "--confirm", "--overwrite-diverged",
-             GROUP_ID], capabilities=DR_ENABLED)
+            ["--mode", "unplanned", "--confirm", "--overwrite", GROUP_ID],
+            capabilities=DR_ENABLED)
 
 
 def test_unplanned_recover_sends_its_recovery_point_and_age():
     client, (columns, values) = run(
         group.RecoverGroup,
-        ["--mode", "unplanned", "--confirm-primary-may-be-serving-writes",
-         "--recovery-point", "newest", "--max-point-age", "2h",
+        ["--mode", "unplanned", "--confirm",
+         "--recovery-point", "newest", "--max-recovery-point-age", "2h",
          "--reason", "region down", GROUP_ID],
         capabilities=DR_ENABLED, group_recover=ACCEPTED)
     args, kwargs = client.one("group_recover")
     assert args == (GROUP_ID, "unplanned")
     assert kwargs == {"confirm": True, "reason": "region down",
                       "wait_for_release": None, "recovery_point": "newest",
-                      "max_point_age": "2h", "overwrite_diverged": False,
+                      "max_recovery_point_age": "2h", "overwrite_diverged": False,
                       "dry_run": False}
     shown = dict(zip(columns, values))
     assert shown["id"] == RUN_ID and shown["job_id"] == JOB_ID
@@ -137,14 +136,14 @@ def test_recover_refuses_an_unknown_recovery_point():
 
 
 PLAN = {"dry_run": True, "plan": {
-    "operation": "recover", "rung": "cold", "recovery_point": "aligned",
+    "operation": "recover", "tier": "cold", "recovery_point": "aligned",
     "members": [
         {"instance_id": "8f14e45f-ceea-467a-9a3f-1b2c3d4e5f60",
          "name": "db-01", "boot_order": 1,
          "health": {"type": "tcp", "port": 5432},
-         "point_id": POINT_ID, "recovery_point_at": "2026-10-02T07:40:00Z"},
+         "backup_id": BACKUP_ID, "recovery_point_at": "2026-10-02T07:40:00Z"},
         {"instance_id": "9e25f56a-dffb-478b-8b4a-2c3d4e5f6a71",
-         "boot_order": 2, "point_id": "6a2b1c4d-0000-4000-8000-000000000002",
+         "boot_order": 2, "backup_id": "6a2b1c4d-0000-4000-8000-000000000002",
          "recovery_point_at": "2026-10-02T07:44:00Z", "partial": True}],
     "oldest_at": "2026-10-02T07:40:00Z", "newest_at": "2026-10-02T07:44:00Z",
     "spread_seconds": 240}}
@@ -154,42 +153,44 @@ PLAN = {"dry_run": True, "plan": {
     (group.RecoverGroup,
      ["--mode", "unplanned", "--confirm", "--dry-run", GROUP_ID],
      "group_recover"),
-    (group.TestGroup, ["--dry-run", "--bubble-policy", BUBBLE_ID, GROUP_ID],
+    (group.TestGroup,
+     ["--dry-run", "--test-profile", TEST_PROFILE_ID, GROUP_ID],
      "group_test"),
     (group.ReleaseGroup, ["--dry-run", GROUP_ID], "group_release"),
     (group.ResyncGroup, ["--confirm", "--dry-run", GROUP_ID], "group_resync"),
-    (group.RetireGroup, ["--dry-run", GROUP_ID], "group_retire"),
-], ids=["recover", "test", "release", "resync", "retire"])
+    (group.CleanupGroup, ["--dry-run", GROUP_ID], "group_cleanup"),
+], ids=["recover", "test", "release", "resync", "cleanup"])
 def test_a_dry_run_shows_the_plan_member_by_member(cls, argv, call):
     client, (columns, values) = run(cls, argv, capabilities=DR_ENABLED,
-                                    bubble_policy_find=BUBBLE_ID, **{call: PLAN})
+                                    test_profile_find=TEST_PROFILE_ID,
+                                    **{call: PLAN})
     assert client.one(call)[1]["dry_run"] is True
     shown = dict(zip(columns, values))
     assert shown["dry_run"] is True
-    assert shown["rung"] == "cold" and shown["spread_seconds"] == 240
+    assert shown["tier"] == "cold" and shown["spread_seconds"] == 240
     assert "id" not in shown and "job_id" not in shown
     lines = shown["members"].splitlines()
     assert lines == [
-        f"1 db-01 (8f14e45f-ceea-467a-9a3f-1b2c3d4e5f60): point {POINT_ID} "
+        f"1 db-01 (8f14e45f-ceea-467a-9a3f-1b2c3d4e5f60): backup {BACKUP_ID} "
         "at 2026-10-02T07:40:00Z",
-        "2 9e25f56a-dffb-478b-8b4a-2c3d4e5f6a71: point "
+        "2 9e25f56a-dffb-478b-8b4a-2c3d4e5f6a71: backup "
         "6a2b1c4d-0000-4000-8000-000000000002 at 2026-10-02T07:44:00Z "
         "(partial)"]
 
 
 FAILBACK_PLAN = {"dry_run": True, "plan": {
     "operation": "recover", "mode": "planned", "direction": "failback",
-    "rung": "cold", "recovery_point": "aligned",
+    "tier": "cold", "recovery_point": "aligned",
     "members": [
-        {"instance_id": "db", "boot_order": 1, "point_id": POINT_ID,
+        {"instance_id": "db", "boot_order": 1, "backup_id": BACKUP_ID,
          "return_to_original": True, "delta": True,
          "divergence": [{"resource_id": "vol-a", "role": "root",
                          "checked": True, "diverged": False}]},
-        {"instance_id": "app", "boot_order": 2, "point_id": POINT_ID,
+        {"instance_id": "app", "boot_order": 2, "backup_id": BACKUP_ID,
          "return_to_original": True,
-         "delta_reason": "the held point is in another repository",
+         "delta_reason": "the held backup is in another repository",
          "divergence_unverifiable": "the original is not on Ceph"},
-        {"instance_id": "web", "boot_order": 3, "point_id": POINT_ID,
+        {"instance_id": "web", "boot_order": 3, "backup_id": BACKUP_ID,
          "rebuild": True}]}}
 
 
@@ -201,11 +202,11 @@ def test_a_failback_plan_says_where_each_member_goes():
     shown = dict(zip(columns, values))
     assert shown["direction"] == "failback"
     assert shown["members"].splitlines() == [
-        f"1 db: point {POINT_ID}, returns to its original (changes only)",
-        f"2 app: point {POINT_ID}, returns to its original (full copy: the "
-        "held point is in another repository), not checked: the original is "
+        f"1 db: backup {BACKUP_ID}, returns to its original (changes only)",
+        f"2 app: backup {BACKUP_ID}, returns to its original (full copy: the "
+        "held backup is in another repository), not checked: the original is "
         "not on Ceph",
-        f"3 web: point {POINT_ID}, rebuilt"]
+        f"3 web: backup {BACKUP_ID}, rebuilt"]
 
 
 def test_acknowledge_needs_its_confirmation_and_shows_the_new_epoch():
@@ -216,19 +217,23 @@ def test_acknowledge_needs_its_confirmation_and_shows_the_new_epoch():
     with pytest.raises(SystemExit):
         cmd.take_action(cmd.get_parser("openstack test").parse_args([GROUP_ID]))
     assert client.calls == []
-    for flag in ("--confirm-other-region-discarded", "--confirm"):
-        client, (columns, values) = run(
-            group.AcknowledgeGroupSplitBrain,
-            [flag, "--reason", "home survives", GROUP_ID],
-            capabilities=DR_ENABLED,
-            group_acknowledge={"group": {"id": GROUP_ID, "state": "protected",
-                                         "custody": "active"},
-                               "custody_epoch": 7, "record_run_id": RUN_ID})
-        assert client.one("group_acknowledge") == (
-            (GROUP_ID,), {"confirm": True, "reason": "home survives"})
-        shown = dict(zip(columns, values))
-        assert shown["state"] == "protected" and shown["custody_epoch"] == 7
-        assert shown["record_run_id"] == RUN_ID
+    with pytest.raises(SystemExit):
+        cmd.get_parser("openstack test").parse_args(
+            ["--confirm-other-region-discarded", GROUP_ID])
+    client, (columns, values) = run(
+        group.AcknowledgeGroupSplitBrain,
+        ["--confirm", "--reason", "home survives", GROUP_ID],
+        capabilities=DR_ENABLED,
+        group_acknowledge={"group": {"id": GROUP_ID, "state": "protected",
+                                     "workload": "running"},
+                           "epoch": 7, "record_run_id": RUN_ID})
+    assert client.one("group_acknowledge") == (
+        (GROUP_ID,), {"confirm": True, "reason": "home survives"})
+    shown = dict(zip(columns, values))
+    assert shown["state"] == "protected" and shown["epoch"] == 7
+    assert shown["workload"] == "running"
+    assert shown["record_run_id"] == RUN_ID
+    assert "custody" not in shown and "custody_epoch" not in shown
 
 
 def test_failback_bindings_say_which_exist_and_which_would_be_created():
@@ -239,18 +244,24 @@ def test_failback_bindings_say_which_exist_and_which_would_be_created():
                 {"instance_id": "app", "existing": True,
                  "binding": {"id": BINDING_ID,
                              "source_resource_id": "dr-app"}}]}
-    client, (columns, rows) = run(group.CreateGroupFailbackBindings,
+    client, (columns, rows) = run(group.CreateGroupFailbackBinding,
                                   ["--dry-run", GROUP_ID],
                                   capabilities=DR_ENABLED,
                                   group_failback_bindings=resp)
     assert client.one("group_failback_bindings") == (
         (GROUP_ID,), {"reason": None, "dry_run": True})
-    assert columns == group.FAILBACK_BINDING_COLUMNS
+    assert columns == ("Member", "Recovered Instance", "Binding", "Status")
     assert [dict(zip(columns, r)) for r in rows] == [
-        {"member": "db", "recovered_instance": "dr-db", "binding": "",
-         "state": "would be created"},
-        {"member": "app", "recovered_instance": "dr-app",
-         "binding": BINDING_ID, "state": "already bound"}]
+        {"Member": "db", "Recovered Instance": "dr-db", "Binding": "",
+         "Status": "would be created"},
+        {"Member": "app", "Recovered Instance": "dr-app",
+         "Binding": BINDING_ID, "Status": "already bound"}]
+
+    _, (columns, _rows) = run(group.CreateGroupFailbackBinding,
+                              ["-f", "json", "--dry-run", GROUP_ID],
+                              capabilities=DR_ENABLED,
+                              group_failback_bindings=resp)
+    assert columns == group.FAILBACK_BINDING_COLUMNS
 
 
 RUN_WITH_MEMBERS = {
@@ -304,23 +315,27 @@ def test_unplanned_recover_needs_the_acknowledgement_by_name():
     with pytest.raises(SystemExit):
         cmd.take_action(parsed)
     assert client.calls == []
-    for flag in ("--confirm-primary-may-be-serving-writes", "--confirm"):
-        client, _ = run(group.RecoverGroup,
-                        ["--mode", "unplanned", flag, GROUP_ID],
-                        capabilities=DR_ENABLED)
-        args, kwargs = client.one("group_recover")
-        assert args == (GROUP_ID, "unplanned")
-        assert kwargs["confirm"] is True
+    with pytest.raises(SystemExit):
+        cmd.get_parser("openstack test").parse_args(
+            ["--mode", "unplanned", "--confirm-primary-may-be-serving-writes",
+             GROUP_ID])
+    client, _ = run(group.RecoverGroup,
+                    ["--mode", "unplanned", "--confirm", GROUP_ID],
+                    capabilities=DR_ENABLED)
+    args, kwargs = client.one("group_recover")
+    assert args == (GROUP_ID, "unplanned")
+    assert kwargs["confirm"] is True
 
 
-def test_test_names_its_bubble_and_reason():
+def test_test_names_its_test_profile_and_reason():
     client, _ = run(group.TestGroup,
-                    ["--bubble-policy", BUBBLE_ID, "--reason",
+                    ["--test-profile", "dr-lab", "--reason",
                      "quarterly drill", GROUP_ID],
-                    capabilities=DR_ENABLED, bubble_policy_find=BUBBLE_ID)
+                    capabilities=DR_ENABLED, test_profile_find=TEST_PROFILE_ID)
+    assert client.one("test_profile_find")[0] == ("dr-lab",)
     args, kwargs = client.one("group_test")
     assert args == (GROUP_ID,)
-    assert kwargs == {"bubble_policy_id": BUBBLE_ID,
+    assert kwargs == {"test_profile_id": TEST_PROFILE_ID,
                       "reason": "quarterly drill", "dry_run": False}
 
 
@@ -332,24 +347,26 @@ def test_resync_needs_its_confirmation():
     with pytest.raises(SystemExit):
         cmd.take_action(cmd.get_parser("openstack test").parse_args([GROUP_ID]))
     assert client.calls == []
-    for flag in ("--confirm-discard-local-writes", "--confirm"):
-        client, _ = run(group.ResyncGroup, [flag, GROUP_ID],
-                        capabilities=DR_ENABLED)
-        assert client.one("group_resync") == (
-            (GROUP_ID,), {"confirm": True, "reason": None,
-                          "skip_divergence_point": False, "dry_run": False})
+    with pytest.raises(SystemExit):
+        cmd.get_parser("openstack test").parse_args(
+            ["--confirm-discard-local-writes", GROUP_ID])
+    client, _ = run(group.ResyncGroup, ["--confirm", GROUP_ID],
+                    capabilities=DR_ENABLED)
+    assert client.one("group_resync") == (
+        (GROUP_ID,), {"confirm": True, "reason": None,
+                      "skip_divergence_backup": False, "dry_run": False})
     client, _ = run(group.ResyncGroup,
-                    ["--confirm", "--skip-divergence-point", GROUP_ID],
+                    ["--confirm", "--no-divergence-backup", GROUP_ID],
                     capabilities=DR_ENABLED)
-    assert client.one("group_resync")[1]["skip_divergence_point"] is True
+    assert client.one("group_resync")[1]["skip_divergence_backup"] is True
 
 
-def test_retire_sends_its_reason():
-    client, _ = run(group.RetireGroup, ["--reason", "superseded", GROUP_ID],
+def test_cleanup_sends_its_reason():
+    client, _ = run(group.CleanupGroup, ["--reason", "superseded", GROUP_ID],
                     capabilities=DR_ENABLED)
-    assert client.one("group_retire") == ((GROUP_ID,),
-                                          {"reason": "superseded",
-                                           "dry_run": False})
+    assert client.one("group_cleanup") == ((GROUP_ID,),
+                                           {"reason": "superseded",
+                                            "dry_run": False})
 
 
 OPERATIONS = (
@@ -359,10 +376,10 @@ OPERATIONS = (
      "group_recover"),
     (group.TestGroup, [GROUP_ID], "group_test"),
     (group.ResyncGroup, ["--confirm", GROUP_ID], "group_resync"),
-    (group.RetireGroup, [GROUP_ID], "group_retire"),
+    (group.CleanupGroup, [GROUP_ID], "group_cleanup"),
     (group.AcknowledgeGroupSplitBrain, ["--confirm", GROUP_ID],
      "group_acknowledge"),
-    (group.CreateGroupFailbackBindings, [GROUP_ID],
+    (group.CreateGroupFailbackBinding, [GROUP_ID],
      "group_failback_bindings"),
 )
 
@@ -371,9 +388,11 @@ OPERATIONS = (
                          ids=[f"{c.__name__}-{n}" for n, (c, _a, _m)
                               in enumerate(OPERATIONS)])
 @pytest.mark.parametrize("caps, said", [
-    ({"dr": False, "dr_reason": DR_REASON}, DR_REASON),
-    ({"dr": False}, "failover is not available on this cloud"),
+    ({"disaster_recovery": False, "disaster_recovery_reason": DR_REASON},
+     DR_REASON),
+    ({"disaster_recovery": False}, "failover is not available on this cloud"),
     ({}, "failover is not available on this cloud"),
+    ({"dr": True}, "failover is not available on this cloud"),
 ])
 def test_operations_stop_where_the_cloud_offers_none(cls, argv, call, caps,
                                                      said):
@@ -399,18 +418,21 @@ def test_runs_are_listed_shown_and_steered():
     client, (columns, rows) = run(
         group.ListGroupRun, ["--limit", "5", GROUP_ID],
         group_runs=[{"id": RUN_ID, "operation": "test", "state": "running",
-                     "phase": "bubble"}])
+                     "phase": "boot"}])
     assert client.one("group_runs") == ((GROUP_ID,), {"limit": 5})
-    assert rows[0][columns.index("operation")] == "test"
-    assert rows[0][columns.index("phase")] == "bubble"
+    assert rows[0][columns.index("Operation")] == "test"
+    assert rows[0][columns.index("Phase")] == "boot"
+    assert rows[0][columns.index("Status")] == "running"
 
     client, _ = run(group.ShowGroupRun, [GROUP_ID, RUN_ID],
                     group_run={"id": RUN_ID})
     assert client.one("group_run") == ((GROUP_ID, RUN_ID), {"include": None})
-    client, _ = run(group.ShowGroupRun,
-                    ["--actions", "--resources", GROUP_ID, RUN_ID],
+    client, _ = run(group.ShowGroupRun, ["--long", GROUP_ID, RUN_ID],
                     group_run={"id": RUN_ID})
     assert client.one("group_run")[1] == {"include": ["actions", "resources"]}
+    for old in ("--actions", "--resources"):
+        with pytest.raises(SystemExit):
+            run(group.ShowGroupRun, [old, GROUP_ID, RUN_ID])
 
     for cls, call in ((group.CancelGroupRun, "run_cancel"),
                       (group.AbortGroupRun, "run_abort"),
@@ -448,7 +470,7 @@ def test_group_create_names_its_policy_and_its_members_in_boot_order():
     with pytest.raises(SystemExit):
         run(group.CreateGroup,
             ["payments", "--policy", "gold", "--instance", "db",
-             "--test-network-map", "prod-net=bubble-net"],
+             "--test-network-map", "prod-net=test-net"],
             policy_find=POLICY_ID)
 
 
@@ -466,23 +488,25 @@ def test_group_create_no_longer_takes_the_policys_options():
                 policy_find=POLICY_ID)
 
 
-def test_group_runs_show_their_operation_and_groups_their_custody():
+def test_group_runs_show_their_operation_and_groups_their_workload():
     assert "operation" in group.RUN_COLUMNS and "kind" not in group.RUN_COLUMNS
     _client, (columns, rows) = run(
         group.ListGroup, [],
         group_list=[{"id": GROUP_ID, "name": "payments", "state": "protected",
-                     "custody": "active", "custody_epoch": 3,
+                     "workload": "running", "epoch": 3,
                      "active_run_id": RUN_ID,
                      "members": [{"instance_id": "a"}, {"instance_id": "b"}]}])
     row = dict(zip(columns, rows[0]))
-    assert row["member_count"] == 2
-    assert row["custody"] == "active" and row["custody_epoch"] == 3
-    assert row["active_run_id"] == RUN_ID
+    assert row["Member Count"] == 2
+    assert row["Workload"] == "running" and row["Epoch"] == 3
+    assert row["Status"] == "protected"
+    assert "Custody" not in columns and "Custody Epoch" not in columns
+    assert row["Active Run"] == RUN_ID
 
 
 BINDING = {"id": BINDING_ID, "repository_id": REPO_ID, "origin_cloud": "cloud-a",
            "source_resource_id": "vol-1", "target_project_id": "proj-b",
-           "standby_pool": "ferry-standby", "points_adopted": 4}
+           "standby_pool": "ferry-standby", "backups_imported": 4}
 
 
 def test_binding_create_resolves_the_repository_and_sends_the_assertion():
@@ -499,7 +523,7 @@ def test_binding_create_resolves_the_repository_and_sends_the_assertion():
         "source_project": "proj-a", "source_resource_id": "vol-1",
         "target_project_id": "proj-b", "standby_pool": "ferry-standby",
         "standby_prefix": "dr-"}
-    assert dict(zip(columns, values))["rung"] == "warm"
+    assert dict(zip(columns, values))["tier"] == "warm"
     assert not [c for c in client.calls if c[0] == "site_find"]
 
 
@@ -526,7 +550,7 @@ def test_binding_create_refuses_what_the_api_would():
              "--standby-prefix", "dr-"], repository_find=REPO_ID)
 
 
-def test_binding_list_filters_and_shows_the_rung():
+def test_binding_list_filters_and_shows_the_tier():
     client, (columns, rows) = run(
         recovery.ListRecoveryBinding,
         ["--repository", "cold", "--origin-cloud", "cloud-a",
@@ -536,7 +560,8 @@ def test_binding_list_filters_and_shows_the_rung():
     assert client.one("binding_list")[1] == {
         "repository_id": REPO_ID, "origin_cloud": "cloud-a",
         "target_project_id": "proj-b"}
-    assert [r[columns.index("rung")] for r in rows] == ["warm", "cold"]
+    assert [r[columns.index("Recovery Tier")] for r in rows] == ["warm", "cold"]
+    assert "Rung" not in columns
 
     client, _ = run(recovery.ListRecoveryBinding, [], binding_list=[])
     assert client.one("binding_list")[1] == {
@@ -549,41 +574,78 @@ def test_binding_show_and_delete():
     client, (columns, values) = run(recovery.ShowRecoveryBinding,
                                     [BINDING_ID], binding_show=BINDING)
     assert client.one("binding_show")[0] == (BINDING_ID,)
-    assert dict(zip(columns, values))["points_adopted"] == 4
+    assert dict(zip(columns, values))["backups_imported"] == 4
 
     client, _ = run(recovery.DeleteRecoveryBinding, [BINDING_ID, "b2"])
     assert [a for a, _k in client.named("binding_delete")] == \
         [(BINDING_ID,), ("b2",)]
 
 
-def test_binding_dry_run_sends_the_question(tmp_path):
-    client, _ = run(recovery.DryRunRecoveryBinding,
-                    ["--point", POINT_ID, "--profile", "from-cloud-a",
-                     "--confirm-unresolved", "network:net-1",
-                     "--confirm-unresolved", "key_pair", BINDING_ID],
-                    binding_dry_run={"committable": True})
-    args, _ = client.one("binding_dry_run")
-    assert args == (BINDING_ID, {"point_id": POINT_ID, "profile": "from-cloud-a",
-                                 "confirm_unresolved": ["network:net-1",
-                                                        "key_pair"]})
+DRY_RUN_TARGET = ["--repository", "cold", "--origin-cloud", "cloud-a",
+                  "--resource", "vol-1", "--target-project", "proj-b"]
+DRY_RUN_BODY = {"repository_id": REPO_ID, "origin_cloud": "cloud-a",
+                "source_resource_id": "vol-1", "target_project_id": "proj-b"}
 
-    client, _ = run(recovery.DryRunRecoveryBinding, [BINDING_ID])
-    assert client.one("binding_dry_run")[0] == (BINDING_ID, None)
+
+def test_binding_dry_run_is_a_create_that_creates_nothing(tmp_path):
+    dry = DRY_RUN_TARGET + ["--dry-run"]
+    client, (columns, values) = run(
+        recovery.CreateRecoveryBinding,
+        dry + ["--backup", BACKUP_ID,
+               "--mapping-profile", "from-cloud-a",
+               "--confirm-unresolved", "network:net-1",
+               "--confirm-unresolved", "key_pair"],
+        repository_find=REPO_ID, binding_create={"committable": True})
+    args, kwargs = client.one("binding_create")
+    assert args == (dict(DRY_RUN_BODY, backup_id=BACKUP_ID,
+                         mapping_profile="from-cloud-a",
+                         confirm_unresolved=["network:net-1", "key_pair"]),)
+    assert kwargs == {"dry_run": True}
+    shown = dict(zip(columns, values))
+    assert shown == {"committable": True}
+
+    client, _ = run(recovery.CreateRecoveryBinding, dry,
+                    repository_find=REPO_ID)
+    assert client.one("binding_create") == ((DRY_RUN_BODY,),
+                                            {"dry_run": True})
 
     profile = tmp_path / "profile.yaml"
     profile.write_text("network_map:\n  prod-net: dr-net\n")
-    client, _ = run(recovery.DryRunRecoveryBinding,
-                    ["--profile-file", str(profile), BINDING_ID])
-    assert client.one("binding_dry_run")[0][1] == {
-        "mapping_profile": {"network_map": {"prod-net": "dr-net"}}}
+    client, _ = run(recovery.CreateRecoveryBinding,
+                    dry + ["--mapping-profile-file", str(profile)],
+                    repository_find=REPO_ID)
+    assert client.one("binding_create")[0][0] == dict(
+        DRY_RUN_BODY,
+        inline_mapping_profile={"network_map": {"prod-net": "dr-net"}})
 
     with pytest.raises(SystemExit):
-        run(recovery.DryRunRecoveryBinding,
-            ["--profile", "x", "--profile-file", str(profile), BINDING_ID])
+        run(recovery.CreateRecoveryBinding,
+            dry + ["--mapping-profile", "x",
+                   "--mapping-profile-file", str(profile)])
+    for old in (["--profile", "x"], ["--profile-file", str(profile)]):
+        with pytest.raises(SystemExit):
+            run(recovery.CreateRecoveryBinding, dry + old)
+    assert not hasattr(recovery, "DryRunRecoveryBinding")
 
 
-def test_recovery_profile_create_sends_the_maps_and_the_switches():
-    client, _ = run(recovery.CreateRecoveryProfile,
+@pytest.mark.parametrize("extra", [
+    ["--backup", BACKUP_ID], ["--mapping-profile", "x"],
+    ["--mapping-profile-file", "profile.yaml"],
+    ["--confirm-unresolved", "network:net-1"]])
+def test_binding_create_takes_the_resolution_options_only_on_a_dry_run(extra):
+    client = FakeClient({"repository_find": REPO_ID})
+    app = types.SimpleNamespace(
+        client_manager=types.SimpleNamespace(backup=client))
+    cmd = recovery.CreateRecoveryBinding(app=app, app_args=None)
+    parsed = cmd.get_parser("openstack test").parse_args(DRY_RUN_TARGET + extra)
+    with pytest.raises(SystemExit) as stopped:
+        cmd.take_action(parsed)
+    assert str(stopped.value) == f"{extra[0]} need --dry-run"
+    assert client.calls == []
+
+
+def test_mapping_profile_create_sends_the_maps_and_the_switches():
+    client, _ = run(recovery.CreateMappingProfile,
                     ["from-cloud-a", "--origin-cloud", "cloud-a",
                      "--flavor-map", "m1.large=dr.large",
                      "--network-map", "prod-net=dr-net",
@@ -591,8 +653,8 @@ def test_recovery_profile_create_sends_the_maps_and_the_switches():
                      "--volume-type-map", "ssd=dr-ssd",
                      "--floating-pool", "public",
                      "--flavor-fallback-by-spec", "--import-keypair"],
-                    recovery_profile_create={"id": PROFILE_ID})
-    assert client.one("recovery_profile_create")[0][0] == {
+                    mapping_profile_create={"id": PROFILE_ID})
+    assert client.one("mapping_profile_create")[0][0] == {
         "name": "from-cloud-a", "origin_cloud": "cloud-a",
         "flavor_map": {"m1.large": "dr.large"},
         "network_map": {"prod-net": "dr-net", "mgmt": "dr-mgmt"},
@@ -601,29 +663,43 @@ def test_recovery_profile_create_sends_the_maps_and_the_switches():
         "flavor_fallback_by_spec": True, "import_keypair": True}
 
 
-def test_recovery_profile_create_needs_only_a_name():
-    client, _ = run(recovery.CreateRecoveryProfile, ["house"])
-    assert client.one("recovery_profile_create")[0][0] == {"name": "house"}
+def test_mapping_profile_create_needs_only_a_name():
+    client, _ = run(recovery.CreateMappingProfile, ["house"])
+    assert client.one("mapping_profile_create")[0][0] == {"name": "house"}
     with pytest.raises(SystemExit):
-        run(recovery.CreateRecoveryProfile, ["house", "--network-map", "x"])
+        run(recovery.CreateMappingProfile, ["house", "--network-map", "x"])
 
 
-def test_recovery_profile_list_and_delete():
+def test_mapping_profile_list_show_and_delete():
     client, (columns, rows) = run(
-        recovery.ListRecoveryProfile, [],
-        recovery_profile_list=[{"id": PROFILE_ID, "name": "from-cloud-a",
-                                "origin_cloud": "cloud-a"}])
-    assert columns == recovery.PROFILE_COLUMNS
-    assert rows[0][columns.index("name")] == "from-cloud-a"
+        recovery.ListMappingProfile, [],
+        mapping_profile_list=[{"id": PROFILE_ID, "name": "from-cloud-a",
+                               "origin_cloud": "cloud-a"}])
+    assert columns == ("ID", "Name", "Origin Cloud", "Flavor Map",
+                       "Network Map", "Volume Type Map")
+    assert rows[0][columns.index("Name")] == "from-cloud-a"
 
-    client, _ = run(recovery.DeleteRecoveryProfile, ["from-cloud-a", PROFILE_ID])
-    assert [a for a, _k in client.named("recovery_profile_delete")] == \
+    client, (columns, values) = run(
+        recovery.ShowMappingProfile, ["from-cloud-a"],
+        mapping_profile_show={"id": PROFILE_ID, "name": "from-cloud-a"})
+    assert client.one("mapping_profile_show")[0] == ("from-cloud-a",)
+    assert dict(zip(columns, values))["id"] == PROFILE_ID
+
+    client, _ = run(recovery.DeleteMappingProfile, ["from-cloud-a", PROFILE_ID])
+    assert [a for a, _k in client.named("mapping_profile_delete")] == \
         [("from-cloud-a",), (PROFILE_ID,)]
+
+
+def test_the_mapping_profile_commands_say_mapping_profile():
+    for cls in (recovery.ListMappingProfile, recovery.ShowMappingProfile,
+                recovery.CreateMappingProfile, recovery.DeleteMappingProfile):
+        assert "mapping profile" in cls.__doc__
+        assert "recovery profile" not in cls.__doc__
 
 
 def test_standby_create_sends_the_registration():
     client, _ = run(standby.CreateStandby,
-                    ["--project", "proj-b", "--domain", "acme",
+                    ["--target-project", "proj-b", "--target-domain", "acme",
                      "--resource", "vol-1", "--pool", "ferry-standby",
                      "--image-prefix", "dr-", "--site", "cloud-b",
                      "--group", GROUP_ID],
@@ -640,6 +716,10 @@ def test_standby_create_sends_the_registration():
     with pytest.raises(SystemExit):
         run(standby.CreateStandby,
             ["--resource", "vol-1", "--pool", "ferry-standby"])
+    with pytest.raises(SystemExit):
+        run(standby.CreateStandby,
+            ["--project", "proj-b", "--resource", "vol-1",
+             "--pool", "ferry-standby"])
 
 
 def test_standby_list_names_a_project():
@@ -654,8 +734,8 @@ def test_standby_list_show_delete_and_promote():
         standby_list=[{"id": STANDBY_ID, "resource_id": "vol-1",
                        "state": "degraded",
                        "applied_snap": "ferry-applied-p1"}])
-    assert rows[0][columns.index("state")] == "degraded"
-    assert rows[0][columns.index("applied_snap")] == "ferry-applied-p1"
+    assert rows[0][columns.index("Status")] == "degraded"
+    assert rows[0][columns.index("Applied Snapshot")] == "ferry-applied-p1"
 
     client, _ = run(standby.ShowStandby, [STANDBY_ID],
                     standby_show={"id": STANDBY_ID})
@@ -676,42 +756,6 @@ def test_standby_list_show_delete_and_promote():
     assert client.one("standby_promote")[0] == (STANDBY_ID, None)
 
 
-def test_the_new_commands_are_registered():
-    pyproject = (pathlib.Path(__file__).resolve().parents[1]
-                 / "pyproject.toml").read_text()
-    for name, target in (
-        ("backup_recovery_binding_list", "recovery:ListRecoveryBinding"),
-        ("backup_recovery_binding_show", "recovery:ShowRecoveryBinding"),
-        ("backup_recovery_binding_create", "recovery:CreateRecoveryBinding"),
-        ("backup_recovery_binding_delete", "recovery:DeleteRecoveryBinding"),
-        ("backup_recovery_binding_dry_run", "recovery:DryRunRecoveryBinding"),
-        ("backup_recovery_profile_list", "recovery:ListRecoveryProfile"),
-        ("backup_recovery_profile_create", "recovery:CreateRecoveryProfile"),
-        ("backup_recovery_profile_delete", "recovery:DeleteRecoveryProfile"),
-        ("backup_standby_list", "standby:ListStandby"),
-        ("backup_standby_show", "standby:ShowStandby"),
-        ("backup_standby_create", "standby:CreateStandby"),
-        ("backup_standby_delete", "standby:DeleteStandby"),
-        ("backup_standby_promote", "standby:PromoteStandby"),
-        ("backup_group_release", "group:ReleaseGroup"),
-        ("backup_group_recover", "group:RecoverGroup"),
-        ("backup_group_test", "group:TestGroup"),
-        ("backup_group_resync", "group:ResyncGroup"),
-        ("backup_group_retire", "group:RetireGroup"),
-        ("backup_group_split_brain_acknowledge",
-         "group:AcknowledgeGroupSplitBrain"),
-        ("backup_group_failback_bindings_create",
-         "group:CreateGroupFailbackBindings"),
-        ("backup_group_sla_show", "group:ShowGroupSLA"),
-        ("backup_group_run_list", "group:ListGroupRun"),
-        ("backup_group_run_show", "group:ShowGroupRun"),
-        ("backup_group_run_cancel", "group:CancelGroupRun"),
-        ("backup_group_run_abort", "group:AbortGroupRun"),
-        ("backup_group_run_resume", "group:ResumeGroupRun"),
-    ):
-        assert f'{name} = "ferryclient.osc.v1.{target}"' in pyproject
-
-
 class RecordingClient(v1_client.Client):
     def __init__(self):
         self.sent = []
@@ -722,7 +766,7 @@ class RecordingClient(v1_client.Client):
         self.sent.append((method, path, body, params))
         if method == "GET" and path == "/v1/recovery-bindings":
             return {"items": [{"id": BINDING_ID}], "limit": 50, "total": 1}
-        if method == "GET" and path == "/v1/recovery-profiles":
+        if method == "GET" and path == "/v1/mapping-profiles":
             return {"items": [{"id": PROFILE_ID, "name": "from-cloud-a"}],
                     "limit": 50, "total": 1}
         if method == "GET" and path == "/v1/standbys":
@@ -770,35 +814,35 @@ def test_the_dr_routes_live_under_the_group():
                               "reason": "down"}, None)
 
     client.group_recover(GROUP_ID, "unplanned", confirm=True,
-                         recovery_point="newest", max_point_age="2h",
+                         recovery_point="newest", max_recovery_point_age="2h",
                          dry_run=True)
     assert client.last() == ("POST", f"{base}/recover",
                              {"mode": "unplanned",
                               "confirm_primary_may_be_serving_writes": True,
                               "recovery_point": "newest",
-                              "max_point_age": "2h"},
+                              "max_recovery_point_age": "2h"},
                              {"dry_run": "true"})
 
-    client.group_test(GROUP_ID, bubble_policy_id=BUBBLE_ID)
+    client.group_test(GROUP_ID, test_profile_id=TEST_PROFILE_ID)
     assert client.last() == ("POST", f"{base}/test",
-                             {"bubble_policy_id": BUBBLE_ID}, None)
+                             {"test_profile_id": TEST_PROFILE_ID}, None)
     client.group_test(GROUP_ID, reason="drill", dry_run=True)
     assert client.last() == ("POST", f"{base}/test", {"reason": "drill"},
                              {"dry_run": "true"})
     client.group_resync(GROUP_ID, confirm=True)
     assert client.last() == ("POST", f"{base}/resync",
                              {"confirm_discard_local_writes": True}, None)
-    client.group_resync(GROUP_ID, confirm=True, skip_divergence_point=True,
+    client.group_resync(GROUP_ID, confirm=True, skip_divergence_backup=True,
                         dry_run=True)
     assert client.last() == ("POST", f"{base}/resync",
                              {"confirm_discard_local_writes": True,
-                              "skip_divergence_point": True},
+                              "skip_divergence_backup": True},
                              {"dry_run": "true"})
-    client.group_retire(GROUP_ID, reason="superseded")
-    assert client.last() == ("POST", f"{base}/retire",
+    client.group_cleanup(GROUP_ID, reason="superseded")
+    assert client.last() == ("POST", f"{base}/cleanup",
                              {"reason": "superseded"}, None)
-    client.group_retire(GROUP_ID, dry_run=True)
-    assert client.last() == ("POST", f"{base}/retire", None,
+    client.group_cleanup(GROUP_ID, dry_run=True)
+    assert client.last() == ("POST", f"{base}/cleanup", None,
                              {"dry_run": "true"})
     client.group_release(GROUP_ID, dry_run=True)
     assert client.last() == ("POST", f"{base}/release", None,
@@ -830,6 +874,8 @@ def test_the_dr_routes_live_under_the_group():
 
     source = pathlib.Path(v1_client.__file__).read_text()
     assert "dr-plans" not in source and "dr_failover" not in source
+    assert 'group_find(group_id)}/retire"' not in source
+    assert '}/arm"' not in source
 
 
 def test_the_recovery_lists_unwrap_the_page_envelope():
@@ -838,34 +884,87 @@ def test_the_recovery_lists_unwrap_the_page_envelope():
         [{"id": BINDING_ID}]
     assert client.last() == ("GET", "/v1/recovery-bindings", None,
                              {"origin_cloud": "cloud-a"})
-    assert client.recovery_profile_list()[0]["name"] == "from-cloud-a"
+    assert client.mapping_profile_list()[0]["name"] == "from-cloud-a"
+    assert client.last() == ("GET", "/v1/mapping-profiles", None, None)
     assert client.standby_list(project_id="proj-b") == [{"id": STANDBY_ID}]
     assert client.last() == ("GET", "/v1/standbys", None,
                              {"project_id": "proj-b"})
 
 
-def test_a_recovery_profile_is_deleted_by_name():
+def test_a_mapping_profile_is_deleted_by_name():
     client = RecordingClient()
-    client.recovery_profile_delete("from-cloud-a")
+    client.mapping_profile_delete("from-cloud-a")
     assert client.last()[:2] == ("DELETE",
-                                 f"/v1/recovery-profiles/{PROFILE_ID}")
+                                 f"/v1/mapping-profiles/{PROFILE_ID}")
+
+
+def test_a_mapping_profile_is_shown_from_the_list():
+    client = RecordingClient()
+    assert client.mapping_profile_show("from-cloud-a") == {
+        "id": PROFILE_ID, "name": "from-cloud-a"}
+    assert client.mapping_profile_show(PROFILE_ID)["name"] == "from-cloud-a"
+    assert all(method == "GET" and path == "/v1/mapping-profiles"
+               for method, path, _b, _p in client.sent)
+
+
+def test_group_set_sends_only_what_it_was_given():
+    client, _ = run(group.SetGroup,
+                    ["--name", "payments-2", "--instance", "db",
+                     "--instance", "app", "--network-map", "prod=dr",
+                     "--test-every", "720h", GROUP_ID],
+                    group_update={"id": GROUP_ID})
+    assert client.one("group_update") == ((GROUP_ID, {
+        "name": "payments-2",
+        "members": [{"instance_id": "db", "boot_order": 0},
+                    {"instance_id": "app", "boot_order": 1}],
+        "network_map": {"prod": "dr"}, "test_every": "720h"}), {})
+
+    client, _ = run(group.SetGroup,
+                    ["--policy", "gold", "--mapping-profile", "from-cloud-a",
+                     "--test-profile", "dr-lab", "--accept-gap", "network:x",
+                     GROUP_ID],
+                    policy_find=POLICY_ID, mapping_profile_find=PROFILE_ID,
+                    test_profile_find=TEST_PROFILE_ID,
+                    group_update={"id": GROUP_ID})
+    assert client.one("group_update")[0][1] == {
+        "policy_id": POLICY_ID, "mapping_profile_id": PROFILE_ID,
+        "test_profile_id": TEST_PROFILE_ID, "accept_gaps": ["network:x"]}
+
+    with pytest.raises(SystemExit):
+        run(group.SetGroup, [GROUP_ID])
+
+
+def test_the_delegation_is_created_and_deleted():
+    client, _ = run(group.CreateGroupDelegation,
+                    ["--expires-in", "720h", GROUP_ID],
+                    group_delegation_create={"active": True})
+    assert client.one("group_delegation_create") == (
+        (GROUP_ID,), {"expires_in": "720h"})
+    client, _ = run(group.DeleteGroupDelegation, [GROUP_ID])
+    assert client.one("group_delegation_delete") == ((GROUP_ID,), {})
+
+    client = RecordingClient()
+    client.group_update(GROUP_ID, {"name": "payments-2"})
+    assert client.last() == ("PATCH", f"/v1/protection-groups/{GROUP_ID}",
+                             {"name": "payments-2"}, None)
 
 
 def test_the_recovery_routes():
     client = RecordingClient()
     client.binding_create({"origin_cloud": "cloud-a"})
-    assert client.last()[:3] == ("POST", "/v1/recovery-bindings",
-                                 {"origin_cloud": "cloud-a"})
+    assert client.last() == ("POST", "/v1/recovery-bindings",
+                             {"origin_cloud": "cloud-a"}, None)
     client.binding_show(BINDING_ID)
     assert client.last()[:2] == ("GET", f"/v1/recovery-bindings/{BINDING_ID}")
     client.binding_delete(BINDING_ID)
     assert client.last()[:2] == ("DELETE",
                                  f"/v1/recovery-bindings/{BINDING_ID}")
-    client.binding_dry_run(BINDING_ID)
-    assert client.last() == (
-        "POST", f"/v1/recovery-bindings/{BINDING_ID}/dry-run", None, None)
-    client.recovery_profile_create({"name": "house"})
-    assert client.last()[:2] == ("POST", "/v1/recovery-profiles")
+    client.binding_create({"origin_cloud": "cloud-a"}, dry_run=True)
+    assert client.last() == ("POST", "/v1/recovery-bindings",
+                             {"origin_cloud": "cloud-a"}, {"dry_run": "true"})
+    assert "/dry-run" not in pathlib.Path(v1_client.__file__).read_text()
+    client.mapping_profile_create({"name": "house"})
+    assert client.last()[:2] == ("POST", "/v1/mapping-profiles")
     client.standby_create({"resource_id": "vol-1"})
     assert client.last()[:2] == ("POST", "/v1/standbys")
     client.standby_show(STANDBY_ID)

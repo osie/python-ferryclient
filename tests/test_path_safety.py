@@ -17,8 +17,8 @@ def _client_capturing_paths():
 
 
 @pytest.mark.parametrize("call,arg,want", [
-    ("point_show", "../jobs", "/v1/points/..%2Fjobs"),
-    ("point_delete", "../jobs", "/v1/points/..%2Fjobs"),
+    ("backup_show", "../jobs", "/v1/backups/..%2Fjobs"),
+    ("backup_delete", "../jobs", "/v1/backups/..%2Fjobs"),
     ("job_show", "../repositories", "/v1/jobs/..%2Frepositories"),
     ("restore_show", "../plans", "/v1/restores/..%2Fplans"),
     ("binding_show", "../jobs", "/v1/recovery-bindings/..%2Fjobs"),
@@ -70,11 +70,11 @@ def test_key_fingerprints_escapes_the_repository():
 def test_an_empty_id_is_refused_before_any_request():
     client, calls = _client_capturing_paths()
     with pytest.raises(exceptions.BadRequest):
-        client.point_show("")
+        client.backup_show("")
     assert calls == []
 
 
 def test_a_query_param_is_not_path_escaped():
     client, calls = _client_capturing_paths()
-    client.point_document("p1", repository="../x")
-    assert calls[-1][1] == "/v1/points/p1/document"
+    client.backup_record("p1", repository="../x")
+    assert calls[-1][1] == "/v1/backups/p1/record"

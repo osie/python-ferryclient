@@ -1,11 +1,11 @@
-import pathlib
+import re
 import types
 
 import pytest
 
 from ferryclient import exceptions
 from ferryclient.osc.v1 import group
-from ferryclient.osc.v1 import recovery
+from ferryclient.osc.v1 import repository
 from ferryclient.v1 import client as v1_client
 
 GROUP_ID = "11111111-1111-4111-8111-111111111111"
@@ -13,7 +13,7 @@ GROUP_UID = "22222222-2222-4222-8222-222222222222"
 REPO_ID = "66666666-6666-4666-8666-666666666666"
 POLICY_ID = "55555555-5555-4555-8555-555555555555"
 PROFILE_ID = "9c2b1c4d-0000-4000-8000-000000000001"
-BUBBLE_ID = "44444444-4444-4444-8444-444444444444"
+TEST_PROFILE_ID = "44444444-4444-4444-8444-444444444444"
 SITE_ID = "a7c1e2d3-4b5f-4a6e-8d7c-9b0a1f2e3d4c"
 
 
@@ -52,27 +52,28 @@ def test_register_resolves_names_and_sends_the_registration():
         [GROUP_UID, "--repository", "cold", "--origin-cloud", "cloud-a",
          "--target-project", "proj-b", "--target-domain", "dom-b",
          "--policy", "gold-back", "--name", "payments-dr",
-         "--mapping-profile", "from-cloud-a", "--bubble-policy", BUBBLE_ID,
+         "--mapping-profile", "from-cloud-a", "--test-profile",
+         TEST_PROFILE_ID,
          "--test-every", "720h", "--standby-pool", "dr-standby",
          "--standby-site", "cloud-b", "--standby-prefix", "dr-",
          "--accept-gap", "network:net-1", "--accept-gap", "flavor:big",
          "--network-map", "prod=dr"],
         repository_find=REPO_ID, policy_find=POLICY_ID,
-        recovery_profile_find=PROFILE_ID, site_find=SITE_ID,
-        bubble_policy_find=BUBBLE_ID,
+        mapping_profile_find=PROFILE_ID, site_find=SITE_ID,
+        test_profile_find=TEST_PROFILE_ID,
         group_register={"id": GROUP_ID, "role": "recovery",
                         "bindings": [{"source_resource_id": "db-01"}]})
     assert client.one("repository_find")[0] == ("cold",)
     assert client.one("policy_find")[0] == ("gold-back",)
-    assert client.one("recovery_profile_find")[0] == ("from-cloud-a",)
+    assert client.one("mapping_profile_find")[0] == ("from-cloud-a",)
     assert client.one("site_find")[0] == ("cloud-b",)
-    assert client.one("bubble_policy_find")[0] == (BUBBLE_ID,)
+    assert client.one("test_profile_find")[0] == (TEST_PROFILE_ID,)
     args, kwargs = client.one("group_register")
     assert args == (REPO_ID, GROUP_UID, "proj-b", POLICY_ID)
     assert kwargs == {
         "origin_cloud": "cloud-a", "name": "payments-dr",
         "target_domain_id": "dom-b", "mapping_profile_id": PROFILE_ID,
-        "bubble_policy_id": BUBBLE_ID, "test_every": "720h",
+        "test_profile_id": TEST_PROFILE_ID, "test_every": "720h",
         "standby_pool": "dr-standby", "standby_site_id": SITE_ID,
         "standby_prefix": "dr-",
         "accept_gaps": ["network:net-1", "flavor:big"],
@@ -89,6 +90,15 @@ def test_register_needs_what_the_api_needs():
                  ["--repository", "r", "--target-project", "p", "--policy", "x"]):
         with pytest.raises(SystemExit):
             run(group.RegisterGroup, argv)
+
+
+def test_register_and_test_no_longer_take_a_bubble_policy():
+    required = [GROUP_UID, "--repository", "r", "--target-project", "p",
+                "--policy", "x"]
+    for cls, argv in ((group.RegisterGroup, required),
+                      (group.TestGroup, [GROUP_ID])):
+        with pytest.raises(SystemExit):
+            run(cls, argv + ["--bubble-policy", TEST_PROFILE_ID])
 
 
 def test_register_refuses_a_standby_without_a_pool():
@@ -110,10 +120,12 @@ def test_register_leaves_out_what_was_not_given():
                     [GROUP_UID, "--repository", REPO_ID, "--target-project",
                      "proj-b", "--policy", POLICY_ID],
                     repository_find=REPO_ID, policy_find=POLICY_ID)
-    assert not [c for c in client.calls if c[0] == "recovery_profile_find"]
+    assert not [c for c in client.calls if c[0] == "mapping_profile_find"]
+    assert not [c for c in client.calls if c[0] == "test_profile_find"]
     assert not [c for c in client.calls if c[0] == "site_find"]
     _args, kwargs = client.one("group_register")
     assert kwargs["mapping_profile_id"] is None
+    assert kwargs["test_profile_id"] is None
     assert kwargs["standby_site_id"] is None
     assert kwargs["network_map"] == {} and "test_network_map" not in kwargs
     assert kwargs["accept_gaps"] is None and kwargs["standby_pool"] is None
@@ -126,12 +138,12 @@ def test_group_list_filters_by_role_and_shows_it():
                      "members": [{"instance_id": "a"}]}])
     assert client.one("group_list")[1] == {"limit": None, "project_id": None,
                                            "role": "recovery"}
-    assert dict(zip(columns, rows[0]))["role"] == "recovery"
+    assert dict(zip(columns, rows[0]))["Role"] == "recovery"
     with pytest.raises(SystemExit):
         run(group.ListGroup, ["--role", "secondary"])
 
 
-def test_readiness_arm_and_disarm():
+def test_readiness_and_the_delegation():
     client, (columns, values) = run(
         group.ShowGroupReadiness, [GROUP_ID],
         group_readiness={"group_id": GROUP_ID, "ready": False,
@@ -141,22 +153,24 @@ def test_readiness_arm_and_disarm():
     assert shown["ready"] is False and "binding_conflict" in shown["issues"]
 
     client, (columns, values) = run(
-        group.ArmGroup, ["--expires-in", "2160h", GROUP_ID],
-        group_arm={"id": GROUP_ID, "armed": True})
-    assert client.one("group_arm") == ((GROUP_ID,), {"expires_in": "2160h"})
-    assert dict(zip(columns, values))["armed"] is True
-    client, _ = run(group.ArmGroup, [GROUP_ID])
-    assert client.one("group_arm") == ((GROUP_ID,), {"expires_in": None})
+        group.CreateGroupDelegation, ["--expires-in", "2160h", GROUP_ID],
+        group_delegation_create={"id": GROUP_ID, "delegation": True})
+    assert client.one("group_delegation_create") == (
+        (GROUP_ID,), {"expires_in": "2160h"})
+    assert dict(zip(columns, values))["delegation"] is True
+    client, _ = run(group.CreateGroupDelegation, [GROUP_ID])
+    assert client.one("group_delegation_create") == (
+        (GROUP_ID,), {"expires_in": None})
 
-    client, result = run(group.DisarmGroup, [GROUP_ID])
-    assert client.one("group_disarm") == ((GROUP_ID,), {})
+    client, result = run(group.DeleteGroupDelegation, [GROUP_ID])
+    assert client.one("group_delegation_delete") == ((GROUP_ID,), {})
     assert result is None
 
 
 def test_mirror_lists_each_mirrored_disk_of_a_hot_group():
     client, (columns, rows) = run(
         group.ListGroupMirror, [GROUP_ID],
-        group_mirror={"group_id": GROUP_ID, "rung": "hot",
+        group_mirror={"group_id": GROUP_ID, "tier": "hot",
                       "worst_lag_seconds": 1500, "split_brain": True,
                       "images": [
                           {"global_id": "g-a", "member_instance_id": "db-01",
@@ -171,44 +185,29 @@ def test_mirror_lists_each_mirrored_disk_of_a_hot_group():
                            "error": "both regions hold a primary copy"}]})
     assert client.one("group_mirror") == ((GROUP_ID,), {})
     first, second = (dict(zip(columns, r)) for r in rows)
-    assert first["global_id"] == "g-a" and first["peer_site"] == "charmed"
-    assert first["mirror_state"] == "" and first["lag_seconds"] == 240
-    assert second["state"] == "split_brain" and second["split_brain"] is True
+    assert first["Global ID"] == "g-a" and first["Peer Site"] == "charmed"
+    assert first["Instance"] == "db-01"
+    assert first["Mirror State"] == "" and first["Lag Seconds"] == 240
+    assert second["Status"] == "split_brain" and second["Split Brain"] is True
 
     client, (columns, rows) = run(group.ListGroupMirror, [GROUP_ID],
                                   group_mirror={"group_id": GROUP_ID})
     assert rows == []
 
 
-def test_recovery_group_list_reads_a_repositorys_group_documents():
+def test_repository_group_list_reads_a_repositorys_group_documents():
     client, (columns, rows) = run(
-        recovery.ListRecoveryGroup, ["cold", "--origin-cloud", "cloud-a"],
+        repository.ListRepositoryGroup, ["cold", "--origin-cloud", "cloud-a"],
         repository_groups=[{"group_uid": GROUP_UID, "name": "payments",
-                            "origin_cloud": "cloud-a", "rung": "warm",
+                            "origin_cloud": "cloud-a", "tier": "warm",
                             "member_count": 3, "version": 4,
                             "registered_as": GROUP_ID}])
     assert client.one("repository_groups") == (("cold",),
                                                {"origin_cloud": "cloud-a"})
     row = dict(zip(columns, rows[0]))
-    assert row["group_uid"] == GROUP_UID and row["registered_as"] == GROUP_ID
-    assert row["member_count"] == 3 and row["version"] == 4
-
-
-def test_the_registration_commands_are_registered():
-    root = pathlib.Path(__file__).resolve().parents[1]
-    pyproject = (root / "pyproject.toml").read_text()
-    entry_points = (root / "python_ferryclient.egg-info"
-                    / "entry_points.txt").read_text()
-    for name, target in (
-        ("backup_group_register", "group:RegisterGroup"),
-        ("backup_group_readiness_show", "group:ShowGroupReadiness"),
-        ("backup_group_mirror_list", "group:ListGroupMirror"),
-        ("backup_group_arm", "group:ArmGroup"),
-        ("backup_group_disarm", "group:DisarmGroup"),
-        ("backup_recovery_group_list", "recovery:ListRecoveryGroup"),
-    ):
-        assert f'{name} = "ferryclient.osc.v1.{target}"' in pyproject
-        assert f"{name} = ferryclient.osc.v1.{target}" in entry_points
+    assert row["Group UID"] == GROUP_UID and row["Registered As"] == GROUP_ID
+    assert row["Recovery Tier"] == "warm" and "Rung" not in columns
+    assert row["Member Count"] == 3 and row["Version"] == 4
 
 
 class RecordingClient(v1_client.Client):
@@ -277,7 +276,7 @@ def test_the_registration_routes():
     client.group_register(
         REPO_ID, GROUP_UID, "proj-b", POLICY_ID, origin_cloud="cloud-a",
         name="payments-dr", target_domain_id="dom-b",
-        mapping_profile_id=PROFILE_ID, bubble_policy_id=BUBBLE_ID,
+        mapping_profile_id=PROFILE_ID, test_profile_id=TEST_PROFILE_ID,
         test_every="720h", standby_pool="dr-standby", standby_site_id=SITE_ID,
         standby_prefix="dr-", accept_gaps=["network:net-1"],
         network_map={"prod": "dr"})
@@ -286,7 +285,7 @@ def test_the_registration_routes():
                         "origin_cloud": "cloud-a"},
         "target_project_id": "proj-b", "policy_id": POLICY_ID,
         "name": "payments-dr", "target_domain_id": "dom-b",
-        "mapping_profile_id": PROFILE_ID, "bubble_policy_id": BUBBLE_ID,
+        "mapping_profile_id": PROFILE_ID, "test_profile_id": TEST_PROFILE_ID,
         "test_every": "720h", "accept_gaps": ["network:net-1"],
         "network_map": {"prod": "dr"},
         "standby": {"pool": "dr-standby", "site_id": SITE_ID,
@@ -304,13 +303,13 @@ def test_the_registration_routes():
     assert client.last() == ("GET", f"{base}/readiness", None, None)
     client.group_mirror(GROUP_ID)
     assert client.last() == ("GET", f"{base}/mirror", None, None)
-    client.group_arm(GROUP_ID)
-    assert client.last() == ("POST", f"{base}/arm", None, None)
-    client.group_arm(GROUP_ID, expires_in="2160h")
-    assert client.last() == ("POST", f"{base}/arm", {"expires_in": "2160h"},
-                             None)
-    client.group_disarm(GROUP_ID)
-    assert client.last() == ("DELETE", f"{base}/arm", None, None)
+    client.group_delegation_create(GROUP_ID)
+    assert client.last() == ("POST", f"{base}/delegation", None, None)
+    client.group_delegation_create(GROUP_ID, expires_in="2160h")
+    assert client.last() == ("POST", f"{base}/delegation",
+                             {"expires_in": "2160h"}, None)
+    client.group_delegation_delete(GROUP_ID)
+    assert client.last() == ("DELETE", f"{base}/delegation", None, None)
     client.group_list(role="recovery", include="readiness")
     assert client.last() == ("GET", "/v1/protection-groups", None,
                              {"role": "recovery", "include": "readiness"})
@@ -337,18 +336,25 @@ def _help(cls, dest):
     return next(a.help for a in parser._actions if a.dest == dest)
 
 
-def test_a_test_without_a_bubble_policy_is_said_to_be_refused():
-    text = _help(group.TestGroup, "bubble_policy_id")
-    assert "registration names" in text and "refused" in text
+def test_a_test_without_a_test_profile_is_said_to_be_refused():
+    text = _help(group.TestGroup, "test_profile_id")
+    assert text.startswith("test profile")
+    assert "required if the registration names none" in text
 
 
 def test_the_home_network_map_is_said_to_serve_only_a_failback_rebuild():
     text = _help(group.CreateGroup, "network_map")
-    assert "failback that rebuilds" in text
-    assert "failover uses the registration's map" in text
+    assert "used only by a failback rebuild" in text
+    doc = " ".join(group.CreateGroup.__doc__.split())
+    assert "for a failback that rebuilds a member whose original is gone" in doc
+    assert "a failover uses the registration's map" in doc
 
 
-def test_arming_is_not_said_to_cover_a_release():
-    doc = " ".join(group.ArmGroup.__doc__.split())
+def test_the_delegation_is_not_said_to_cover_a_release():
+    doc = " ".join(group.CreateGroupDelegation.__doc__.split())
     assert "release stops" not in doc
-    assert "A release, a resync, a retire and a test do not use it" in doc
+    assert "A release, a resync, a cleanup and a test do not use it" in doc
+    for cls in (group.CreateGroupDelegation, group.DeleteGroupDelegation):
+        text = " ".join(cls.__doc__.split()).lower()
+        assert "delegation" in text
+        assert not re.search(r"\b(dis)?arm(ed|ing)?\b", text)

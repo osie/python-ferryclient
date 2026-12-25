@@ -12,10 +12,10 @@ import types
 import pytest
 
 from ferryclient import exceptions
+from ferryclient.osc.v1 import backup
 from ferryclient.osc.v1 import hold
 from ferryclient.osc.v1 import misc
 from ferryclient.osc.v1 import plan
-from ferryclient.osc.v1 import point
 from ferryclient.osc.v1 import policy
 from ferryclient.osc.v1 import repository
 from ferryclient.osc.v1 import restore
@@ -27,7 +27,7 @@ PLAN_ID = "22222222-2222-4222-8222-222222222222"
 OTHER_POLICY_ID = "55555555-5555-4555-8555-555555555555"
 REPO_ID = "66666666-6666-4666-8666-666666666666"
 VAULT_ID = "77777777-7777-4777-8777-777777777777"
-POINT_ID = "88888888-8888-4888-8888-888888888888"
+BACKUP_ID = "88888888-8888-4888-8888-888888888888"
 SITE_ID = "99999999-9999-4999-8999-999999999999"
 LOCAL_SITE_ID = "aaaaaaaa-0000-4000-8000-000000000001"
 
@@ -71,8 +71,8 @@ class FakeClient:
     def vault_list(self, **filters):
         self._record("vault_list", **filters)
         return [{"id": VAULT_ID, "name": "Immutable", "immutable": True,
-                 "sentence": "A backup taken here by hand is kept from a day "
-                             "to 90 days."}]
+                 "summary": "A backup taken here by hand is kept from a day "
+                            "to 90 days."}]
 
     def vault_show(self, ref):
         self._record("vault_show", ref)
@@ -89,7 +89,7 @@ class FakeClient:
     def policy_list(self, **filters):
         self._record("policy_list", **filters)
         return [{"id": POLICY_ID, "name": "gold", "state": "active",
-                 "mandatory": True, "sentence": "every hour; kept two days"}]
+                 "mandatory": True, "summary": "every hour; kept two days"}]
 
     def policy_show(self, ref, **params):
         self._record("policy_show", ref, **params)
@@ -103,8 +103,12 @@ class FakeClient:
         self._record("policy_update", ref, body,
                      apply_to_existing=apply_to_existing)
 
-    def policy_assign(self, ref, body, remove=False):
-        self._record("policy_assign", ref, body, remove=remove)
+    def policy_assign(self, ref, body):
+        self._record("policy_assign", ref, body)
+        return {"id": POLICY_ID, "name": "gold"}
+
+    def policy_unassign(self, ref, body):
+        self._record("policy_unassign", ref, body)
         return {"id": POLICY_ID, "name": "gold"}
 
     def policy_deprecate(self, ref):
@@ -120,9 +124,9 @@ class FakeClient:
         return [{"id": PLAN_ID, "name": "nightly", "enabled": True,
                  "resource_kind": "volume",
                  "next_run_at": "2026-09-13T02:00:00Z",
-                 "unsatisfied": ["backup_repository_gone"],
+                 "blockers": ["backup_repository_gone"],
                  "policy": {"id": POLICY_ID, "name": "gold",
-                            "sentence": "every hour"}}]
+                            "summary": "every hour"}}]
 
     def plan_create(self, body):
         self._record("plan_create", body)
@@ -131,25 +135,67 @@ class FakeClient:
     def plan_update(self, ref, body):
         self._record("plan_update", ref, body)
 
-    def plan_restore(self, ref):
-        self._record("plan_restore", ref)
+    def plan_show(self, ref):
+        return {"id": PLAN_ID, "labels": {"env": "prod", "team": "payments"}}
+
+    def plan_undelete(self, ref):
+        self._record("plan_undelete", ref)
         return {"id": PLAN_ID, "deleted_at": None}
 
-    def plan_missed_ticks(self, ref, **filters):
-        self._record("plan_missed_ticks", ref, **filters)
+    def plan_missed_backups(self, ref, **filters):
+        self._record("plan_missed_backups", ref, **filters)
         return [{"scheduled_for": "2026-09-12T02:00:00Z",
                  "deadline": "2026-09-12T04:00:00Z",
                  "reason": "start_within_elapsed",
                  "recorded_at": "2026-09-12T04:00:01Z"}]
 
-    def point_create(self, body):
-        self._record("point_create", body)
-        return {"point_id": "point", "job_id": "job"}
+    def plan_exceptions(self, ref):
+        self._record("plan_exceptions", ref)
+        return [{"resource_id": "vol-1", "resource_kind": "volume",
+                 "disposition": "refused", "reason": "non_rbd_backend"},
+                {"resource_id": "inst-1", "resource_kind": "instance",
+                 "disposition": "at_cost", "reason": "local_disk_via_compute",
+                 "detail": "root read through the compute agent"},
+                {"resource_id": "vol-2", "resource_kind": "volume",
+                 "disposition": "degraded", "reason": "fast_diff_unavailable"}]
 
-    def point_verify(self, point_id):
-        self._record("point_verify", point_id)
+    def resource_list(self, **filters):
+        self._record("resource_list", **filters)
+        return [{"id": "vol-1", "kind": "volume", "protectable": False,
+                 "exception": {"resource_id": "vol-1",
+                               "resource_kind": "volume",
+                               "disposition": "refused",
+                               "reason": "non_rbd_backend"}},
+                {"id": "vol-2", "kind": "volume", "protectable": True}]
+
+    def backup_create(self, body):
+        self._record("backup_create", body)
+        return {"backup_id": "backup", "job_id": "job"}
+
+    def backup_verify(self, backup_id):
+        self._record("backup_verify", backup_id)
         return {"id": "job", "kind": "verify", "state": "pending",
-                "point_id": point_id}
+                "backup_id": backup_id}
+
+    def backup_list(self, **filters):
+        self._record("backup_list", **filters)
+        return [{"id": BACKUP_ID, "plan_id": PLAN_ID, "state": "committed",
+                 "copies": "both"}]
+
+    def backup_undelete(self, backup_id):
+        self._record("backup_undelete", backup_id)
+        return {"id": backup_id, "state": "committed"}
+
+    def vault_create(self, body):
+        self._record("vault_create", body)
+        return {"id": VAULT_ID, "name": body.get("name")}
+
+    def vault_update(self, ref, body):
+        self._record("vault_update", ref, body)
+        return {"id": VAULT_ID}
+
+    def vault_delete(self, ref):
+        self._record("vault_delete", ref)
 
     def restore_create(self, body):
         self._record("restore_create", body)
@@ -159,8 +205,8 @@ class FakeClient:
         self._record("attachment_create", body)
         return {"id": "attachment", "job_id": "job"}
 
-    def repository_register(self, body):
-        self._record("repository_register", body)
+    def repository_create(self, body):
+        self._record("repository_create", body)
         return {"id": "repo", "name": body.get("name")}
 
     def repository_update(self, ref, body):
@@ -212,17 +258,17 @@ FULL_POLICY = [
     "--keep-weekly", "12",
     "--keep-monthly", "12",
     "--keep-yearly", "7",
-    "--anchor", "week=sunday",
-    "--anchor", "month=first",
-    "--anchor", "year=january",
+    "--calendar", "week=sunday",
+    "--calendar", "month=first",
+    "--calendar", "year=january",
     "--backup-repository", "s3-frankfurt",
-    "--instant-tier", "ceph-tier-fra",
+    "--instant-repository", "ceph-tier-fra",
     "--instant-within", "168h",
     "--copy-repository", "s3-bucharest",
     "--copy-keep", "daily=7",
     "--copy-keep", "monthly=12",
     "--recovery-site", "cloud-b",
-    "--recovery-rung", "warm",
+    "--recovery-tier", "warm",
     "--transport", "repository",
     "--rpo-target", "1h",
     "--rto-target", "30m",
@@ -245,8 +291,8 @@ def test_policy_create_sends_the_whole_spec():
                          "jitter": "30m", "start_within": "2h"},
             "keep": {"all": "48h", "daily": 30, "weekly": 12, "monthly": 12,
                      "yearly": 7,
-                     "anchors": {"week": "sunday", "month": "first",
-                                 "year": "january"}},
+                     "calendar": {"week": "sunday", "month": "first",
+                                  "year": "january"}},
             "tiers": {
                 "backup": {"repository_id": "repo-s3-frankfurt"},
                 "instant": {"repository_id": "repo-ceph-tier-fra",
@@ -256,7 +302,7 @@ def test_policy_create_sends_the_whole_spec():
             },
             "recovery": {
                 "site_id": "site-cloud-b",
-                "rung": "warm", "transport": "repository",
+                "tier": "warm", "transport": "repository",
                 "rpo_target": "1h", "rto_target": "30m",
                 "test": {"every": "720h"},
             },
@@ -268,10 +314,10 @@ def test_policy_create_sends_the_whole_spec():
 def test_policy_transport_reaches_the_recovery_section():
     client, _ = run(policy.CreatePolicy,
                     ["platinum", "--every", "1h", "--backup-repository",
-                     "cold", "--recovery-rung", "hot",
+                     "cold", "--recovery-tier", "hot",
                      "--transport", "rbd-mirror"])
     recovery = client.one("policy_create")[0][0]["spec"]["recovery"]
-    assert recovery == {"rung": "hot", "transport": "rbd-mirror"}
+    assert recovery == {"tier": "hot", "transport": "rbd-mirror"}
 
     client, _ = run(policy.SetPolicy, ["gold", "--transport", "repository"])
     assert client.one("policy_update")[0][1] == {
@@ -279,9 +325,17 @@ def test_policy_transport_reaches_the_recovery_section():
 
     client, _ = run(policy.CreatePolicy,
                     ["bronze", "--every", "24h", "--backup-repository",
-                     "cold", "--recovery-rung", "cold"])
+                     "cold", "--recovery-tier", "cold"])
     assert "transport" not in \
         client.one("policy_create")[0][0]["spec"]["recovery"]
+
+    for cls, argv in ((policy.CreatePolicy,
+                       ["gold", "--every", "1h", "--backup-repository",
+                        "cold"]),
+                      (policy.SetPolicy, ["gold"])):
+        for old in ("--recovery-rung", "--rung"):
+            with pytest.raises(SystemExit):
+                run(cls, argv + [old, "warm"])
 
     with pytest.raises(SystemExit):
         run(policy.CreatePolicy,
@@ -309,13 +363,25 @@ def test_policy_create_durations_stay_strings_and_counts_stay_integers():
                     ["bronze", "--every", "24h", "--keep-all", "48h",
                      "--keep-daily", "7", "--backup-repository", "cold",
                      "--copy-repository", "far", "--copy-keep", "all=72h",
-                     "--copy-keep", "daily=7", "--anchor", "week=0"])
+                     "--copy-keep", "daily=7", "--calendar", "week=0"])
     spec = client.one("policy_create")[0][0]["spec"]
     assert spec["schedule"]["every"] == "24h"
     assert spec["keep"]["all"] == "48h"
     assert spec["keep"]["daily"] == 7
-    assert spec["keep"]["anchors"] == {"week": "0"}
+    assert spec["keep"]["calendar"] == {"week": "0"}
+    assert "anchors" not in spec["keep"]
     assert spec["tiers"]["copy"]["keep"] == {"all": "72h", "daily": 7}
+
+
+def test_the_calendar_is_no_longer_called_anchors():
+    for cls, argv in ((policy.CreatePolicy,
+                       ["gold", "--every", "1h", "--backup-repository",
+                        "cold"]),
+                      (policy.SetPolicy, ["gold"]),
+                      (misc.SimulateRetention, ["--policy", "gold"])):
+        for old in ("--anchor", "--anchors"):
+            with pytest.raises(SystemExit):
+                run(cls, argv + [old, "week=sunday"])
 
 
 def test_policy_create_needs_a_cadence_and_a_repository():
@@ -332,40 +398,70 @@ def test_policy_create_needs_a_cadence_and_a_repository():
 def test_policy_set_sends_the_edit_and_the_apply_flag():
     client, _ = run(policy.SetPolicy,
                     ["gold", "--keep-all", "72h", "--keep-daily", "30",
-                     "--apply-to-existing"])
+                     "--apply"])
     args, kwargs = client.one("policy_update")
     assert args[0] == "gold"
     assert args[1] == {"spec": {"keep": {"all": "72h", "daily": 30}}}
     assert kwargs["apply_to_existing"] is True
+    with pytest.raises(SystemExit):
+        run(policy.SetPolicy, ["gold", "--keep-all", "72h",
+                               "--apply-to-existing"])
 
 
-def test_policy_set_without_apply_leaves_existing_points_alone():
-    client, _ = run(policy.SetPolicy, ["gold", "--not-mandatory"])
+def test_policy_set_without_apply_leaves_existing_backups_alone():
+    client, _ = run(policy.SetPolicy, ["gold", "--no-mandatory"])
     args, kwargs = client.one("policy_update")
     assert args[1] == {"mandatory": False}
     assert kwargs["apply_to_existing"] is False
+    with pytest.raises(SystemExit):
+        run(policy.SetPolicy, ["gold", "--not-mandatory"])
 
 
 def test_policy_set_refuses_an_empty_edit():
     with pytest.raises(SystemExit):
         run(policy.SetPolicy, ["gold"])
+    with pytest.raises(SystemExit):
+        run(policy.UnsetPolicy, ["gold"])
 
 
-def test_policy_assign_is_one_command_for_one_route():
+def test_policy_unset_clears_the_optional_blocks():
+    client, _ = run(policy.UnsetPolicy,
+                    ["gold", "--instant-repository", "--copy-repository",
+                     "--recovery", "--verify"])
+    assert client.one("policy_update") == (
+        ("gold", {"spec": {"clear_instant_tier": True,
+                           "clear_copy_tier": True, "clear_recovery": True,
+                           "clear_verify": True}}),
+        {"apply_to_existing": False})
+    client, _ = run(policy.UnsetPolicy, ["gold", "--copy-repository"])
+    assert client.one("policy_update")[0][1] == {
+        "spec": {"clear_copy_tier": True}}
+    for old in ("--instant-tier", "--clear-instant-tier", "--clear-verify"):
+        with pytest.raises(SystemExit):
+            run(policy.SetPolicy, ["gold", old])
+
+
+def test_policy_assign_and_unassign_take_their_own_routes():
     client, _ = run(policy.AssignPolicy,
                     ["gold", "--project", "b2f4", "--domain", "acme"])
     args, kwargs = client.one("policy_assign")
-    assert args[1] == {"projects": ["b2f4"], "domains": ["acme"]}
-    assert kwargs["remove"] is False
+    assert args == ("gold", {"projects": ["b2f4"], "domains": ["acme"]})
+    assert kwargs == {}
+    assert client.named("policy_unassign") == []
 
-    client, _ = run(policy.AssignPolicy,
-                    ["gold", "--project", "b2f4", "--remove"])
-    assert client.one("policy_assign")[1]["remove"] is True
+    client, _ = run(policy.UnassignPolicy, ["gold", "--project", "b2f4"])
+    assert client.one("policy_unassign") == (
+        ("gold", {"projects": ["b2f4"]}), {})
+    assert client.named("policy_assign") == []
 
-
-def test_policy_assign_needs_a_target():
     with pytest.raises(SystemExit):
-        run(policy.AssignPolicy, ["gold"])
+        run(policy.AssignPolicy, ["gold", "--project", "b2f4", "--remove"])
+
+
+@pytest.mark.parametrize("cls", [policy.AssignPolicy, policy.UnassignPolicy])
+def test_policy_assign_needs_a_target(cls):
+    with pytest.raises(SystemExit):
+        run(cls, ["gold"])
 
 
 def test_policy_retire_resolves_a_successor_by_name():
@@ -380,15 +476,30 @@ def test_policy_list_withholds_what_a_tenant_may_not_see():
                      "repository_id", "plan_count"):
         assert withheld not in policy.COLUMNS
     client, (columns, rows) = run(policy.ListPolicy,
-                                  ["--state", "active", "--unsatisfied"])
-    assert columns == policy.COLUMNS
-    assert rows[0][columns.index("sentence")] == "every hour; kept two days"
-    assert client.one("policy_list")[1]["unsatisfied"] == "true"
+                                  ["--status", "active", "--blocked"])
+    assert columns == ("ID", "Name", "Status", "Mandatory", "Summary")
+    assert "Sentence" not in columns
+    assert rows[0][columns.index("Summary")] == "every hour; kept two days"
+    filters = client.one("policy_list")[1]
+    assert filters["blocked"] == "true"
+    assert filters["state"] == "active"
+    assert "unsatisfied" not in filters
+
+    for old in (["--unsatisfied"], ["--state", "active"]):
+        with pytest.raises(SystemExit):
+            run(policy.ListPolicy, old)
 
 
 def test_policy_list_can_be_read_as_a_tenant_would_see_it():
-    client, _ = run(policy.ListPolicy, ["--scope", "tenant"])
-    assert client.one("policy_list")[1]["scope"] == "tenant"
+    client, _ = run(policy.ListPolicy, ["--view", "tenant"])
+    filters = client.one("policy_list")[1]
+    assert filters["view"] == "tenant"
+    assert "scope" not in filters
+    client, _ = run(policy.ShowPolicy, ["gold", "--view", "tenant"])
+    assert client.one("policy_show")[1] == {"view": "tenant"}
+    for cls, argv in ((policy.ListPolicy, []), (policy.ShowPolicy, ["gold"])):
+        with pytest.raises(SystemExit):
+            run(cls, argv + ["--scope", "tenant"])
 
 
 def test_plan_create_names_a_policy_and_nothing_the_policy_owns():
@@ -437,14 +548,54 @@ def test_plan_create_sends_labels_exclusions_and_a_coverage_acceptance():
                      "--resource", "inst-1", "--policy", "gold",
                      "--encryption", "barbican",
                      "--exclude-disk", "vol-9:scsi0",
-                     "--label", "app=payments", "--label", "tier=1",
+                     "--exclude-disk", "vol-10",
+                     "--property", "app=payments", "--property", "tier=1",
                      "--accept-partial-coverage", "sha256:abc"])
     body = client.one("plan_create")[0][0]
     assert body["labels"] == {"app": "payments", "tier": "1"}
     assert body["excluded_disks"] == [{"resource_id": "vol-9",
-                                       "locator": "scsi0"}]
+                                       "locator": "scsi0"},
+                                      {"resource_id": "vol-10"}]
     assert body["partial_coverage"] == {"accept": True, "digest": "sha256:abc"}
     assert body["encryption"] == "barbican"
+    with pytest.raises(SystemExit):
+        run(plan.CreatePlan,
+            ["nightly", "--resource-kind", "volume", "--resource", "v",
+             "--policy", "gold", "--label", "app=payments"])
+
+
+def test_plan_set_replaces_the_disks_left_out_and_unset_protects_all():
+    client, _ = run(plan.SetPlan, ["nightly", "--exclude-disk", "vol-9:scsi0",
+                                   "--exclude-disk", "vol-10"])
+    assert client.one("plan_update")[0][1] == {"excluded_disks": [
+        {"resource_id": "vol-9", "locator": "scsi0"},
+        {"resource_id": "vol-10"}]}
+
+    client, _ = run(plan.UnsetPlan, ["nightly", "--exclude-disk"])
+    assert client.one("plan_update")[0] == ("nightly", {"excluded_disks": []})
+    client, _ = run(plan.UnsetPlan, ["nightly", "--consistency"])
+    assert client.one("plan_update")[0] == ("nightly", {"consistency": ""})
+    client, _ = run(plan.UnsetPlan, ["nightly", "--resource"])
+    assert client.one("plan_update")[0] == ("nightly", {"resource_ids": []})
+    client, _ = run(plan.SetPlan, ["nightly", "--resource", "inst-2",
+                                   "--resource", "inst-3"])
+    assert client.one("plan_update")[0][1] == {"resource_ids": ["inst-2",
+                                                                "inst-3"]}
+    with pytest.raises(SystemExit):
+        run(plan.UnsetPlan, ["nightly"])
+    with pytest.raises(SystemExit):
+        run(plan.SetPlan, ["nightly", "--exclude-disk", ":scsi0"])
+
+
+def test_plan_set_and_unset_property_send_the_whole_label_set():
+    client, _ = run(plan.SetPlan, ["nightly", "--property", "env=staging",
+                                   "--property", "tier=gold"])
+    assert client.one("plan_update")[0][1] == {"labels": {
+        "env": "staging", "team": "payments", "tier": "gold"}}
+
+    client, _ = run(plan.UnsetPlan, ["nightly", "--property", "team"])
+    assert client.one("plan_update")[0] == ("nightly", {"labels": {
+        "env": "prod"}})
 
 
 def test_plan_set_moves_the_plan_to_another_policy():
@@ -462,124 +613,178 @@ def test_plan_set_refuses_every_retired_flag():
 
 def test_plan_list_shows_a_policy_name_rather_than_a_uuid():
     _client, (columns, rows) = run(plan.ListPlan, [])
+    assert columns == ("ID", "Name", "Enabled", "Resource Kind", "Policy",
+                       "Next Run", "Blockers")
+    assert rows[0][columns.index("Policy")] == "gold"
+    assert rows[0][columns.index("Blockers")] == '["backup_repository_gone"]'
+    assert "Unsatisfied" not in columns
+    assert "Status" not in columns
+
+    _client, (columns, rows) = run(plan.ListPlan, ["-f", "json"])
     assert columns == plan.COLUMNS
-    assert rows[0][columns.index("policy")] == "gold"
-    assert rows[0][columns.index("unsatisfied")] == '["backup_repository_gone"]'
-    assert "state" not in columns
+    assert rows[0][columns.index("blockers")] == ["backup_repository_gone"]
 
 
-def test_plan_restore_lifts_a_soft_delete():
-    client, _ = run(plan.RestorePlan, [PLAN_ID])
-    assert client.one("plan_restore")[0] == (PLAN_ID,)
+def test_plan_undelete_lifts_a_soft_delete():
+    client, _ = run(plan.UndeletePlan, [PLAN_ID])
+    assert client.one("plan_undelete")[0] == (PLAN_ID,)
+    assert not hasattr(plan, "RestorePlan")
 
 
-def test_plan_missed_ticks_report_why_a_tick_never_ran():
-    client, (columns, rows) = run(plan.ListPlanMissedTick,
+def test_plan_missed_backups_report_why_a_backup_never_ran():
+    client, (columns, rows) = run(plan.ListPlanMissedBackup,
                                   ["nightly", "--limit", "5"])
-    assert columns == plan.MISSED_TICK_COLUMNS
-    assert rows[0][columns.index("reason")] == "start_within_elapsed"
-    assert client.one("plan_missed_ticks")[1]["limit"] == 5
+    assert columns == ("Scheduled For", "Deadline", "Reason", "Recorded At")
+    assert rows[0][columns.index("Reason")] == "start_within_elapsed"
+    assert client.one("plan_missed_backups")[1]["limit"] == 5
 
 
-def test_point_create_in_a_plan_sends_the_date_it_is_kept_until():
-    client, _ = run(point.CreatePoint,
+def test_plan_exceptions_show_each_disposition():
+    client, (columns, rows) = run(plan.ListPlanException, ["nightly"])
+    assert columns == ("Resource ID", "Resource Kind", "Disposition",
+                       "Reason", "Detail")
+    assert client.one("plan_exceptions")[0] == ("nightly",)
+    assert [r[columns.index("Disposition")] for r in rows] == [
+        "refused", "at_cost", "degraded"]
+    assert rows[1][columns.index("Reason")] == "local_disk_via_compute"
+    assert rows[0][columns.index("Detail")] == ""
+
+
+def test_resource_list_reads_the_reason_from_the_exception():
+    client, (columns, rows) = run(misc.ListResource, ["--kind", "volume"])
+    assert columns == ("ID", "Kind", "Name", "Protectable", "Reason", "Size")
+    assert client.one("resource_list")[1]["kind"] == "volume"
+    assert rows[0][columns.index("Reason")] == "non_rbd_backend"
+    assert rows[1][columns.index("Reason")] == ""
+
+
+def test_backup_create_in_a_plan_sends_the_date_it_is_kept_until():
+    client, _ = run(backup.CreateBackup,
                     ["--plan", "nightly", "--keep-until", "2027-01-31T23:59:59Z"])
-    body = client.one("point_create")[0][0]
+    body = client.one("backup_create")[0][0]
     assert body == {"plan_id": PLAN_ID, "keep_until": "2027-01-31T23:59:59Z"}
 
 
-def test_point_create_without_a_date_leaves_it_to_the_policy():
-    client, _ = run(point.CreatePoint, ["--plan", "nightly"])
-    body = client.one("point_create")[0][0]
+def test_backup_create_without_a_date_leaves_it_to_the_policy():
+    client, _ = run(backup.CreateBackup, ["--plan", "nightly"])
+    body = client.one("backup_create")[0][0]
     assert "keep" not in body and "keep_until" not in body
 
 
-def test_point_create_into_a_vault_names_the_resource_and_vault():
-    client, _ = run(point.CreatePoint,
+def test_backup_create_into_a_vault_names_the_resource_and_vault():
+    client, _ = run(backup.CreateBackup,
                     ["--resource", "vol-9", "--resource-kind", "volume",
                      "--vault", "Immutable", "--consistency", "crash",
                      "--keep-until", "2027-01-31T23:59:59Z"])
-    body = client.one("point_create")[0][0]
+    body = client.one("backup_create")[0][0]
     assert body == {"resource_id": "vol-9", "resource_kind": "volume",
                     "vault_id": VAULT_ID, "consistency": "crash",
                     "keep_until": "2027-01-31T23:59:59Z"}
 
 
-def test_point_create_until_deleted_sends_no_date():
-    client, _ = run(point.CreatePoint,
+def test_backup_create_until_deleted_sends_no_date():
+    client, _ = run(backup.CreateBackup,
                     ["--resource", "vol-9", "--resource-kind", "volume",
                      "--vault", "Standard", "--until-deleted"])
-    body = client.one("point_create")[0][0]
+    body = client.one("backup_create")[0][0]
     assert body["until_deleted"] is True and "keep_until" not in body
 
 
-def test_point_create_by_policy_still_names_the_policy_for_one_release():
-    client, _ = run(point.CreatePoint,
+def test_backup_create_by_policy_still_names_the_policy_for_one_release():
+    client, _ = run(backup.CreateBackup,
                     ["--resource", "vol-9", "--resource-kind", "volume",
                      "--policy", "gold"])
-    body = client.one("point_create")[0][0]
+    body = client.one("backup_create")[0][0]
     assert body["policy_id"] == POLICY_ID and "vault_id" not in body
 
 
-def test_point_create_outside_a_plan_needs_its_kind_and_vault():
+def test_backup_create_outside_a_plan_needs_its_kind_and_vault():
     with pytest.raises(SystemExit):
-        run(point.CreatePoint, ["--resource", "vol-9", "--resource-kind", "volume"])
+        run(backup.CreateBackup,
+            ["--resource", "vol-9", "--resource-kind", "volume"])
 
 
 def test_a_date_and_until_deleted_are_not_both():
     with pytest.raises(SystemExit):
-        run(point.CreatePoint,
+        run(backup.CreateBackup,
             ["--resource", "vol-9", "--resource-kind", "volume",
              "--vault", "Standard", "--until-deleted",
              "--keep-until", "2027-01-31T23:59:59Z"])
 
 
-def test_point_verify_queues_a_job_and_shows_it():
-    client, (columns, values) = run(point.VerifyPoint, [POINT_ID])
-    assert client.one("point_verify")[0] == (POINT_ID,)
+def test_backup_verify_queues_a_job_and_shows_it():
+    client, (columns, values) = run(backup.VerifyBackup, [BACKUP_ID])
+    assert client.one("backup_verify")[0] == (BACKUP_ID,)
     assert dict(zip(columns, values))["kind"] == "verify"
 
 
-def test_point_verify_is_registered_as_a_command():
-    pyproject = pathlib.Path(__file__).resolve().parents[1] / "pyproject.toml"
-    assert ('backup_point_verify = "ferryclient.osc.v1.point:VerifyPoint"'
-            in pyproject.read_text())
-
-
-def test_point_verify_needs_a_point():
+def test_backup_verify_needs_a_backup():
     with pytest.raises(SystemExit):
-        run(point.VerifyPoint, [])
+        run(backup.VerifyBackup, [])
+
+
+def test_backup_undelete_lifts_a_soft_delete():
+    client, (columns, values) = run(backup.UndeleteBackup, [BACKUP_ID])
+    assert client.one("backup_undelete")[0] == (BACKUP_ID,)
+    assert dict(zip(columns, values))["state"] == "committed"
+
+
+def test_backup_list_shows_where_the_copies_are():
+    _client, (columns, rows) = run(backup.ListBackup, [])
+    assert columns == ("ID", "Plan ID", "Resource Kind", "Resource ID",
+                       "Status", "Copies", "Retention", "Created At")
+    assert rows[0][columns.index("Copies")] == "both"
+    assert rows[0][columns.index("Status")] == "committed"
+
+
+def test_backup_list_filters_by_status():
+    client, _ = run(backup.ListBackup, ["--status", "committed"])
+    assert client.one("backup_list")[1]["state"] == "committed"
+    with pytest.raises(SystemExit):
+        run(backup.ListBackup, ["--state", "committed"])
+
+
+def test_backup_list_asks_for_the_tenant_view():
+    client, _ = run(backup.ListBackup, ["--view", "tenant"])
+    filters = client.one("backup_list")[1]
+    assert filters["view"] == "tenant" and "scope" not in filters
+    with pytest.raises(SystemExit):
+        run(backup.ListBackup, ["--scope", "tenant"])
 
 
 def test_restore_create_sends_the_shape_of_a_restore_as_new():
     client, _ = run(restore.CreateRestore,
-                    ["--point", POINT_ID, "--mode", "instance",
+                    ["--backup", BACKUP_ID, "--mode", "instance",
                      "--name", "web-restored", "--flavor", "m1.large",
-                     "--networks", "net-a,net-b", "--networks", "net-c",
+                     "--network", "net-a", "--network", "net-b",
                      "--key-name", "ops",
-                     "--security-groups", "default, web",
-                     "--disks", "vol-1,vol-2"])
+                     "--security-group", "default",
+                     "--security-group", "web",
+                     "--disk", "vol-1", "--disk", "vol-2"])
     assert client.one("restore_create")[0][0] == {
-        "point_id": POINT_ID, "mode": "instance", "name": "web-restored",
-        "flavor": "m1.large", "networks": ["net-a", "net-b", "net-c"],
+        "backup_id": BACKUP_ID, "mode": "instance", "name": "web-restored",
+        "flavor": "m1.large", "networks": ["net-a", "net-b"],
         "key_name": "ops", "security_groups": ["default", "web"],
         "resource_ids": ["vol-1", "vol-2"]}
+    for old in ("--networks", "--security-groups", "--disks"):
+        with pytest.raises(SystemExit):
+            run(restore.CreateRestore, ["--backup", BACKUP_ID, old, "x"])
 
 
-def test_restore_create_needs_a_point_and_defaults_to_a_new_volume():
+def test_restore_create_needs_a_backup_and_defaults_to_a_new_volume():
     with pytest.raises(SystemExit):
         run(restore.CreateRestore, ["--mode", "volume"])
-    client, _ = run(restore.CreateRestore, ["--point", POINT_ID])
-    assert client.one("restore_create")[0][0] == {"point_id": POINT_ID,
+    client, _ = run(restore.CreateRestore, ["--backup", BACKUP_ID])
+    assert client.one("restore_create")[0][0] == {"backup_id": BACKUP_ID,
                                                   "mode": "volume"}
 
 
 def test_restore_create_restores_a_bucket_into_a_new_one():
     client, _ = run(restore.CreateRestore,
-                    ["--point", POINT_ID, "--mode", "bucket",
+                    ["--backup", BACKUP_ID, "--mode", "bucket",
                      "--name", "logs-restored", "--tier", "chunk"])
     assert client.one("restore_create")[0][0] == {
-        "point_id": POINT_ID, "mode": "bucket", "name": "logs-restored",
+        "backup_id": BACKUP_ID, "mode": "bucket", "name": "logs-restored",
         "tier": "chunk"}
 
 
@@ -587,18 +792,18 @@ def test_restore_create_refuses_a_mode_or_tier_the_api_does_not_have():
     for argv in (["--mode", "cross_cloud"], ["--mode", "attach"],
                  ["--tier", "ceph"]):
         with pytest.raises(SystemExit):
-            run(restore.CreateRestore, ["--point", POINT_ID] + argv)
+            run(restore.CreateRestore, ["--backup", BACKUP_ID] + argv)
 
 
 def test_restore_create_no_longer_targets_another_cloud():
     with pytest.raises(SystemExit):
         run(restore.CreateRestore,
-            ["--point", POINT_ID, "--target-cloud", "cloud-b"])
+            ["--backup", BACKUP_ID, "--target-cloud", "cloud-b"])
 
 
-def test_restore_create_names_a_recovery_profile_and_what_it_confirms():
+def test_restore_create_names_a_mapping_profile_and_what_it_confirms():
     client, _ = run(restore.CreateRestore,
-                    ["--point", POINT_ID, "--mapping-profile", "a-to-b",
+                    ["--backup", BACKUP_ID, "--mapping-profile", "a-to-b",
                      "--confirm-unresolved", "network:net-1",
                      "--confirm-unresolved", "key_pair"])
     body = client.one("restore_create")[0][0]
@@ -609,28 +814,28 @@ def test_restore_create_names_a_recovery_profile_and_what_it_confirms():
 
 def test_attachment_create_attaches_for_four_hours_by_default():
     client, _ = run(restore.CreateAttachment,
-                    ["--point", POINT_ID, "--instance", "inst-1"])
+                    ["--backup", BACKUP_ID, "--instance", "inst-1"])
     assert client.one("attachment_create")[0][0] == {
-        "point_id": POINT_ID, "target_instance_id": "inst-1",
+        "backup_id": BACKUP_ID, "target_instance_id": "inst-1",
         "expires_in": "4h"}
 
 
 def test_attachment_create_picks_one_disk_and_a_ttl():
     client, _ = run(restore.CreateAttachment,
-                    ["--point", POINT_ID, "--instance", "inst-1",
+                    ["--backup", BACKUP_ID, "--instance", "inst-1",
                      "--disk", "vol-2", "--device", "/dev/vdc",
                      "--ttl", "30m"])
     assert client.one("attachment_create")[0][0] == {
-        "point_id": POINT_ID, "target_instance_id": "inst-1",
+        "backup_id": BACKUP_ID, "target_instance_id": "inst-1",
         "resource_id": "vol-2", "device": "/dev/vdc", "expires_in": "30m"}
 
 
 def test_attachment_create_needs_an_instance_and_is_always_read_only():
     with pytest.raises(SystemExit):
-        run(restore.CreateAttachment, ["--point", POINT_ID])
+        run(restore.CreateAttachment, ["--backup", BACKUP_ID])
     with pytest.raises(SystemExit):
         run(restore.CreateAttachment,
-            ["--point", POINT_ID, "--instance", "inst-1", "--read-only"])
+            ["--backup", BACKUP_ID, "--instance", "inst-1", "--read-only"])
 
 
 def _response(status, body=None, text=None, headers=None):
@@ -663,18 +868,18 @@ def test_a_validation_error_says_which_field_and_why():
 
 def test_an_error_shows_its_title_and_its_detail():
     exc = exceptions.from_response(_response(409, {
-        "title": "point is not restorable", "code": "point_not_restorable",
-        "detail": "point is in state pending"}))
+        "title": "backup is not restorable", "code": "backup_not_restorable",
+        "detail": "backup is in state pending"}))
     assert isinstance(exc, exceptions.Conflict)
-    assert str(exc) == ("HTTP 409 (point_not_restorable) point is not "
-                        "restorable: point is in state pending")
+    assert str(exc) == ("HTTP 409 (backup_not_restorable) backup is not "
+                        "restorable: backup is in state pending")
 
 
 def test_an_error_does_not_repeat_a_detail_that_is_its_title():
     exc = exceptions.from_response(_response(404, {
-        "title": "no such point", "detail": "no such point",
+        "title": "no such backup", "detail": "no such backup",
         "code": "not_found"}))
-    assert str(exc) == "HTTP 404 (not_found) no such point"
+    assert str(exc) == "HTTP 404 (not_found) no such backup"
 
 
 def test_a_body_that_is_not_a_problem_document_is_kept_as_the_detail():
@@ -706,13 +911,57 @@ def test_an_error_without_retry_after_has_none():
 
 def test_vault_list_shows_what_a_tenant_may_choose():
     client, (columns, rows) = run(vault.ListVault, [])
-    assert columns == ("id", "name", "immutable", "sentence")
+    assert columns == ("ID", "Name", "Immutable", "Summary")
     assert list(rows)[0][1] == "Immutable"
+    assert list(rows)[0][3].startswith("A backup taken here by hand")
 
 
 def test_vault_show_finds_it_by_name():
     client, _ = run(vault.ShowVault, ["Immutable"])
     assert client.one("vault_show")[0][0] == "Immutable"
+
+
+def test_vault_create_allows_manual_backups_unless_told_otherwise():
+    client, _ = run(vault.CreateVault,
+                    ["Immutable", "--repository", "cold",
+                     "--description", "kept under lock",
+                     "--max-keep", "2160h", "--max-per-day", "3"])
+    assert client.one("repository_find")[0] == ("cold",)
+    assert client.one("vault_create")[0][0] == {
+        "name": "Immutable", "repository_id": "repo-cold",
+        "description": "kept under lock",
+        "manual": {"max_keep": "2160h", "max_per_day": 3}}
+
+    client, _ = run(vault.CreateVault,
+                    ["Policy only", "--repository", "cold", "--public",
+                     "--no-manual"])
+    assert client.one("vault_create")[0][0] == {
+        "name": "Policy only", "repository_id": "repo-cold", "public": True,
+        "manual": {"allowed": False}}
+    with pytest.raises(SystemExit):
+        run(vault.CreateVault, ["Immutable"])
+
+
+def test_vault_set_unset_and_delete():
+    client, _ = run(vault.SetVault,
+                    ["Immutable", "--name", "Locked", "--private", "--manual",
+                     "--no-until-deleted"])
+    assert client.one("vault_update")[0] == ("Immutable", {
+        "name": "Locked", "public": False,
+        "manual": {"allowed": True, "until_deleted": False}})
+    with pytest.raises(SystemExit):
+        run(vault.SetVault, ["Immutable"])
+
+    client, _ = run(vault.UnsetVault,
+                    ["Immutable", "--description", "--max-per-day"])
+    assert client.one("vault_update")[0] == ("Immutable", {
+        "description": "", "manual": {"max_per_day": 0}})
+    with pytest.raises(SystemExit):
+        run(vault.UnsetVault, ["Immutable"])
+
+    client, _ = run(vault.DeleteVault, ["Immutable", VAULT_ID])
+    assert [a for a, _k in client.named("vault_delete")] == [
+        ("Immutable",), (VAULT_ID,)]
 
 
 def test_repository_create_registers_a_contract_not_a_flag():
@@ -724,7 +973,7 @@ def test_repository_create_registers_a_contract_not_a_flag():
                      "--lock-max-retention", "0",
                      "--lock-changeable-until", "2026-09-15T00:00:00Z",
                      "--soft-delete-grace", "336h"])
-    body = client.one("repository_register")[0][0]
+    body = client.one("repository_create")[0][0]
     assert body["object_lock"] == {
         "mode": "compliance", "min_retention": "720h",
         "max_retention": "0",
@@ -760,42 +1009,42 @@ def test_repository_create_names_where_it_is_readable():
                      "--reachable-from-site", "cloud-b",
                      "--reachable-from-site", "cloud-a",
                      "--replica-of", "cold"])
-    body = client.one("repository_register")[0][0]
+    body = client.one("repository_create")[0][0]
     assert body["reachable_from_sites"] == ["site-cloud-b", "site-cloud-a"]
     assert body["replica_of"] == "repo-cold"
 
     client, _ = run(repository.CreateRepository,
                     ["plain", "--kind", "chunk", "--site", "site-b"])
-    body = client.one("repository_register")[0][0]
+    body = client.one("repository_create")[0][0]
     assert "reachable_from_sites" not in body and "replica_of" not in body
 
 
-def test_repository_set_replaces_and_clears_where_it_is_readable():
+def test_repository_set_replaces_and_unset_clears_where_it_is_readable():
     client, _ = run(repository.SetRepository,
                     ["cold-replica", "--reachable-from-site", "cloud-b",
                      "--replica-of", "cold"])
     assert client.one("repository_update")[0][1] == {
         "reachable_from_sites": ["site-cloud-b"], "replica_of": "repo-cold"}
 
-    client, _ = run(repository.SetRepository,
-                    ["cold-replica", "--clear-reachable-from-sites",
-                     "--clear-replica-of"])
+    client, _ = run(repository.UnsetRepository,
+                    ["cold-replica", "--reachable-from-site", "--replica-of"])
     assert client.one("repository_update")[0][1] == {
         "reachable_from_sites": [], "replica_of": ""}
 
-    for argv in (["--clear-reachable-from-sites",
-                  "--reachable-from-site", "cloud-a"],
-                 ["--clear-replica-of", "--replica-of", "cold"]):
+    for old in ("--clear-reachable-from-sites", "--clear-replica-of",
+                "--clear-object-lock"):
         with pytest.raises(SystemExit):
-            run(repository.SetRepository, ["cold-replica"] + argv)
+            run(repository.SetRepository, ["cold-replica", old])
+    with pytest.raises(SystemExit):
+        run(repository.UnsetRepository, ["cold-replica"])
 
 
-def test_repository_create_and_set_say_the_environment_supplies_the_key():
+def test_repository_create_and_set_use_ambient_credentials():
     client, _ = run(repository.CreateRepository,
                     ["theirs", "--kind", "chunk", "--site", "site-b",
                      "--driver", "s3", "--bucket", "ferry-repo",
-                     "--environment-credentials"])
-    body = client.one("repository_register")[0][0]
+                     "--ambient-credentials"])
+    body = client.one("repository_create")[0][0]
     assert body["environment_credentials"] is True
     assert "access_key" not in body
 
@@ -803,25 +1052,25 @@ def test_repository_create_and_set_say_the_environment_supplies_the_key():
                     ["theirs", "--kind", "chunk", "--site", "site-b",
                      "--driver", "s3", "--bucket", "ferry-repo"])
     assert "environment_credentials" not in client.one(
-        "repository_register")[0][0]
+        "repository_create")[0][0]
 
     client, _ = run(repository.SetRepository,
                     ["theirs", "--endpoint", "http://10.10.10.11:6780",
-                     "--environment-credentials"])
+                     "--ambient-credentials"])
     assert client.one("repository_update")[0][1] == {
         "endpoint": "http://10.10.10.11:6780",
         "environment_credentials": True}
 
     with pytest.raises(SystemExit):
-        run(repository.SetRepository, ["theirs", "--environment-credentials"])
-
-
-def test_repository_set_will_not_both_state_and_clear_a_contract():
+        run(repository.SetRepository, ["theirs", "--ambient-credentials"])
     with pytest.raises(SystemExit):
-        run(repository.SetRepository,
-            ["cold", "--clear-object-lock", "--lock-mode", "governance"])
-    client, _ = run(repository.SetRepository,
-                    ["cold", "--clear-object-lock"])
+        run(repository.CreateRepository,
+            ["theirs", "--kind", "chunk", "--site", "site-b",
+             "--environment-credentials"])
+
+
+def test_repository_unset_removes_the_contract():
+    client, _ = run(repository.UnsetRepository, ["cold", "--object-lock"])
     assert client.one("repository_update")[0][1] == {"clear_object_lock": True}
 
 
@@ -843,13 +1092,14 @@ def test_legal_hold_create_needs_one_scope_and_a_reason():
         run(hold.CreateLegalHold, ["--plan", "nightly"])
     with pytest.raises(SystemExit):
         run(hold.CreateLegalHold,
-            ["--plan", "nightly", "--point", "p", "--reason", "x"])
+            ["--plan", "nightly", "--backup", "p", "--reason", "x"])
 
 
 def test_legal_hold_list_is_what_is_still_held_unless_asked_otherwise():
     client, (columns, rows) = run(hold.ListLegalHold, [])
-    assert columns == hold.COLUMNS
-    assert rows[0][columns.index("active")] is True
+    assert columns == ("ID", "Scope", "Target ID", "Reason", "Placed By",
+                       "Placed At", "Active")
+    assert rows[0][columns.index("Active")] is True
     assert client.one("legal_hold_list")[1]["active"] is None
 
     client, _ = run(hold.ListLegalHold, ["--include-lifted"])
@@ -870,11 +1120,11 @@ def test_retention_simulate_is_a_policy_edit():
     client, _ = run(misc.SimulateRetention,
                     ["--policy", "gold", "--plan", "nightly",
                      "--keep-all", "72h", "--keep-monthly", "12",
-                     "--anchor", "month=last"])
+                     "--calendar", "month=last"])
     body = client.one("retention_simulate")[0][0]
     assert body == {"policy_id": POLICY_ID, "plan_id": PLAN_ID,
                     "spec": {"keep": {"all": "72h", "monthly": 12,
-                                      "anchors": {"month": "last"}}}}
+                                      "calendar": {"month": "last"}}}}
     assert "retention" not in body
 
 
@@ -952,7 +1202,7 @@ def test_site_list_shows_every_site_and_which_is_local():
     cmd = misc.ListSite(app=app, app_args=None)
     columns, rows = cmd.take_action(
         cmd.get_parser("openstack backup site list").parse_args([]))
-    assert columns == ("id", "name", "local")
+    assert columns == ("ID", "Name", "Local")
     assert (SITE_ID, "cloud-b", False) in rows
     assert (LOCAL_SITE_ID, "cloud-a", True) in rows
     assert client.last() == ("GET", "/v1/sites", None, None)
@@ -971,7 +1221,7 @@ def test_a_policy_and_a_repository_resolve_their_sites_through_the_api():
                     .parse_args(["gold", "--every", "1h",
                                  "--backup-repository", "cold",
                                  "--recovery-site", "cloud-b",
-                                 "--recovery-rung", "warm"]))
+                                 "--recovery-tier", "warm"]))
     method, path, body, _ = client.last()
     assert (method, path) == ("POST", "/v1/policies")
     assert body["spec"]["recovery"]["site_id"] == SITE_ID
@@ -1002,13 +1252,16 @@ def test_apply_to_existing_is_a_query_parameter():
     assert client.last()[3] is None
 
 
-def test_assign_and_remove_are_one_route():
+def test_assign_and_unassign_are_two_routes():
     client = RecordingClient()
-    client.policy_assign("gold", {"projects": ["p"]}, remove=True)
-    assert client.last() == ("POST", f"/v1/policies/{POLICY_ID}/assign",
-                             {"projects": ["p"]}, {"remove": "true"})
     client.policy_assign("gold", {"projects": ["p"]})
-    assert client.last()[3] is None
+    assert client.last() == ("POST", f"/v1/policies/{POLICY_ID}/assign",
+                             {"projects": ["p"]}, None)
+    client.policy_unassign("gold", {"domains": ["d"]})
+    assert client.last() == ("POST", f"/v1/policies/{POLICY_ID}/unassign",
+                             {"domains": ["d"]}, None)
+    source = pathlib.Path(v1_client.__file__).read_text()
+    assert 'remove="true"' not in source
 
 
 def test_retire_resolves_the_successor_to_an_id():
@@ -1040,6 +1293,21 @@ def test_a_repository_is_patched_and_deleted_by_name_too():
     assert client.last()[:2] == ("PATCH", f"/v1/repositories/{REPO_ID}")
     client.repository_delete("cold")
     assert client.last()[:2] == ("DELETE", f"/v1/repositories/{REPO_ID}")
+    client.repository_create({"name": "warm"})
+    assert client.last() == ("POST", "/v1/repositories", {"name": "warm"},
+                             None)
+
+
+def test_a_vault_is_created_patched_and_deleted():
+    client = RecordingClient()
+    client.vault_create({"name": "Immutable"})
+    assert client.last() == ("POST", "/v1/vaults", {"name": "Immutable"},
+                             None)
+    client.vault_update(VAULT_ID, {"description": ""})
+    assert client.last() == ("PATCH", f"/v1/vaults/{VAULT_ID}",
+                             {"description": ""}, None)
+    client.vault_delete(VAULT_ID)
+    assert client.last()[:2] == ("DELETE", f"/v1/vaults/{VAULT_ID}")
 
 
 def test_coverage_and_holds_send_no_empty_filters():
@@ -1052,20 +1320,47 @@ def test_coverage_and_holds_send_no_empty_filters():
     assert client.last()[:2] == ("DELETE", "/v1/legal-holds/hold-1")
 
 
-def test_point_verify_posts_to_the_point():
+def test_backup_verify_posts_to_the_backup():
     client = RecordingClient()
-    client.point_verify(POINT_ID)
-    assert client.last() == ("POST", f"/v1/points/{POINT_ID}/verify",
+    client.backup_verify(BACKUP_ID)
+    assert client.last() == ("POST", f"/v1/backups/{BACKUP_ID}/verify",
                              None, None)
 
 
-def test_a_plan_is_restored_and_its_missed_ticks_listed_by_name():
+def test_a_plan_is_undeleted_and_its_missed_backups_listed_by_name():
     client = RecordingClient()
-    client.plan_restore("nightly")
+    client.plan_undelete("nightly")
     assert client.last()[:2] == ("POST", f"/v1/plans/{PLAN_ID}/undelete")
-    client.plan_missed_ticks("nightly", limit=5)
-    assert client.last() == ("GET", f"/v1/plans/{PLAN_ID}/missed-ticks",
+    client.backup_undelete(BACKUP_ID)
+    assert client.last() == ("POST", f"/v1/backups/{BACKUP_ID}/undelete",
+                             None, None)
+    client.plan_missed_backups("nightly", limit=5)
+    assert client.last() == ("GET", f"/v1/plans/{PLAN_ID}/missed-backups",
                              None, {"limit": 5})
+
+
+def test_a_plans_exceptions_are_listed_by_name():
+    client = RecordingClient()
+    assert client.plan_exceptions("nightly") == []
+    assert client.last() == ("GET", f"/v1/plans/{PLAN_ID}/exceptions",
+                             None, None)
+    source = pathlib.Path(v1_client.__file__).read_text()
+    assert "/refusals" not in source and "/missed-ticks" not in source
+
+
+def test_repository_health_is_its_own_collection():
+    client = RecordingClient()
+    client.repository_health()
+    assert client.last() == ("GET", "/v1/repository-health", None, None)
+
+
+def test_a_tenant_view_is_asked_for_with_view():
+    client = RecordingClient()
+    client.backup_list(view="tenant", limit=1)
+    assert client.last() == ("GET", "/v1/backups", None,
+                             {"view": "tenant", "limit": 1})
+    client.usage(view="tenant")
+    assert client.last() == ("GET", "/v1/usage", None, {"view": "tenant"})
 
 
 class PagedClient(v1_client.Client):
